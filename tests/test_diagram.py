@@ -1,4 +1,9 @@
-"""Tests for diagram data models and normalization."""
+"""Tests for diagram data models and normalization.
+
+Diagram dictionaries are keyed by the unified string identifiers:
+``bus_positions`` by ``Bus.id`` (e.g. ``"B1"``) and ``branch_routes`` by
+``Branch.id`` (e.g. ``"BR1"``).
+"""
 
 import pytest
 
@@ -7,6 +12,7 @@ from psforge_grid.models.diagram import (
     BusPosition,
     DiagramData,
     DiagramLabel,
+    ImportMeta,
     normalize_coordinates,
 )
 from psforge_grid.models.system import System
@@ -52,24 +58,24 @@ class TestDiagramLabel:
     def test_bus_label(self):
         lbl = DiagramLabel(
             element_type="bus",
-            element_id=1,
+            element_id="B1",
             text_type="name",
             offset_x=10,
             offset_y=20,
         )
         assert lbl.element_type == "bus"
-        assert lbl.element_id == 1
+        assert lbl.element_id == "B1"
         assert lbl.visible is True
         assert lbl.angle == 0.0
 
     def test_branch_label(self):
         lbl = DiagramLabel(
             element_type="branch",
-            element_id=(1, 2, "1"),
+            element_id="BR1",
             text_type="code",
             visible=False,
         )
-        assert lbl.element_id == (1, 2, "1")
+        assert lbl.element_id == "BR1"
         assert lbl.visible is False
 
 
@@ -93,19 +99,30 @@ class TestDiagramData:
         dd = DiagramData(
             coordinate_system="geographic",
             crs="EPSG:4326",
-            bus_positions={1: BusPosition(x=141, y=43)},
+            bus_positions={"B1": BusPosition(x=141, y=43)},
         )
         assert dd.coordinate_system == "geographic"
         assert dd.crs == "EPSG:4326"
+        assert dd.bus_positions["B1"].x == 141
+
+    def test_string_keyed_dicts(self):
+        """bus_positions and branch_routes are keyed by element id strings."""
+        dd = DiagramData(
+            bus_positions={"B1": BusPosition(x=0, y=0), "B2": BusPosition(x=100, y=0)},
+            branch_routes={"BR1": BranchRoute(waypoints=[(0, 0), (100, 0)])},
+        )
+        assert set(dd.bus_positions) == {"B1", "B2"}
+        assert set(dd.branch_routes) == {"BR1"}
+        assert dd.branch_routes["BR1"].waypoints == [(0, 0), (100, 0)]
 
     def test_system_fields(self):
         system = System()
         assert system.diagram_schematic is None
         assert system.diagram_geographic is None
 
-        system.diagram_schematic = DiagramData(bus_positions={1: BusPosition(x=100, y=200)})
+        system.diagram_schematic = DiagramData(bus_positions={"B1": BusPosition(x=100, y=200)})
         assert system.diagram_schematic is not None
-        assert system.diagram_schematic.bus_positions[1].x == 100
+        assert system.diagram_schematic.bus_positions["B1"].x == 100
 
 
 # =========================================================================
@@ -180,3 +197,71 @@ class TestNormalizeCoordinates:
         # Short edge = 1000, long edge = 2000
         assert y_range == 1000
         assert x_range == 2000
+
+
+# =========================================================================
+# JSON round-trip tests
+# =========================================================================
+
+
+class TestJsonDiagramRoundTrip:
+    """Diagram data survives JSON, attached to a real network's ids.
+
+    No supported source format carries drawing data, so the layout is built
+    here: one position per bus and one route per branch of IEEE 14-bus.
+    """
+
+    @pytest.fixture
+    def system_with_diagram(self, fixtures_dir):
+        system = System.from_raw(fixtures_dir / "ieee14.raw")
+        positions = {
+            bus.id: BusPosition(x=100 * i, y=1000 - 50 * i) for i, bus in enumerate(system.buses)
+        }
+        positions["B1"].points = [(0, 1000), (40, 1000)]
+        system.diagram_schematic = DiagramData(
+            coordinate_system="schematic",
+            bus_positions=positions,
+            branch_routes={
+                br.id: BranchRoute(
+                    waypoints=[
+                        (positions[br.from_bus_id].x, positions[br.from_bus_id].y),
+                        (positions[br.to_bus_id].x, positions[br.to_bus_id].y),
+                    ]
+                )
+                for br in system.branches
+            },
+            import_meta=ImportMeta(
+                source_format="dss",
+                scale=2.5,
+                offset_x=10.0,
+                offset_y=-20.0,
+                y_flipped=True,
+                source_bbox=(0.0, 0.0, 640.0, 480.0),
+            ),
+        )
+        return system
+
+    def test_keys_are_element_ids(self, system_with_diagram):
+        """Diagram keys resolve to elements of the system through their ids."""
+        diagram = system_with_diagram.diagram_schematic
+        assert set(diagram.bus_positions) == set(system_with_diagram.get_bus_ids())
+        assert set(diagram.branch_routes) == {br.id for br in system_with_diagram.branches}
+        assert len(diagram.bus_positions) == 14
+        assert len(diagram.branch_routes) == 20
+
+    def test_round_trip(self, system_with_diagram, tmp_path):
+        """Every position, route and import parameter survives write -> read."""
+        path = tmp_path / "diagram.psfg.json"
+        system_with_diagram.to_json(path)
+        loaded = System.from_json(path)
+
+        assert loaded.diagram_geographic is None
+        assert loaded.diagram_schematic == system_with_diagram.diagram_schematic
+
+    def test_no_diagram_round_trip(self, tmp_path):
+        """System without diagram should round-trip cleanly."""
+        path = tmp_path / "plain.psfg.json"
+        System(name="test").to_json(path)
+        loaded = System.from_json(path)
+        assert loaded.diagram_schematic is None
+        assert loaded.diagram_geographic is None

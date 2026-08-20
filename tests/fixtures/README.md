@@ -107,7 +107,8 @@ The following `.psfg.json` files are generated from the source fixtures above an
 #### ieee14.psfg.json - IEEE 14-Bus System
 
 - **Source**: Generated from `ieee14.raw` (and so CC BY 4.0 data; see `NOTICE.md`)
-- **Format**: psforge-grid JSON v1.0
+- **Format**: psforge-grid JSON v1.0. Kept at 1.0 on purpose: it is the fixture that
+  shows 1.x files still load and are migrated to the 2.0 identity schema.
 - **Description**: JSON representation of the IEEE 14-bus system with all buses, branches, generators, loads, and shunts
 
 | Component | Count |
@@ -130,6 +131,13 @@ The following `.psfg.json` files are generated from the source fixtures above an
 | N-1_Line_2-3 | Line 2-3 outage (branch status=0) |
 | heavy_load_bus14 | Double load at bus 14 |
 
+#### ieee14_contingencies_v2.psfg.json - The Same Scenarios, Matched by Element ID
+
+- **Source**: Same scenarios as `ieee14_contingencies.psfg.json`
+- **Format**: psforge-grid-scenario v1.0 (the scenario format itself is unchanged)
+- **Description**: Matches elements by the unified ids (`from_bus_id: "B1"`) instead of
+  integer bus numbers
+
 ## Format Notes
 
 The PSS/E parser supports both v33 and v34 formats:
@@ -143,9 +151,9 @@ Both formats use similar data field layouts within each section, with v34 adding
 
 The psforge-grid `.psfg.json` format uses JSON with explicit metadata:
 - `"format": "psforge-grid"` identifies the file format (prevents confusion with pglib-uc JSON)
-- `"version": "1.0"` for schema versioning
+- `"version": "2.0"` for schema versioning; 1.x files are migrated on load
 - `None` fields are omitted by default for compact output
-- Field names use snake_case with unit suffixes (`_pu`, `_mw`, `_kv`, `_deg`)
+- Field names are the dataclass field names of `psforge_grid.models`
 
 The scenario format (`"format": "psforge-grid-scenario"`) references a base case `.psfg.json` file and defines differential modifications (target + match + set) to generate multiple System variants.
 

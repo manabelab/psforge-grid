@@ -126,7 +126,7 @@ class TestBlankDelimitedFiles:
 
     def test_values_survive_blank_delimiting(self, tmp_path: Path) -> None:
         system = System.from_raw(_write(tmp_path, "blank.raw", BLANK_DELIMITED_RAW))
-        slack = next(bus for bus in system.buses if bus.bus_id == 1)
+        slack = next(bus for bus in system.buses if bus.number == 1)
         assert slack.bus_type == 3
         assert slack.base_kv == pytest.approx(230.0)
         assert slack.v_magnitude == pytest.approx(1.06)
@@ -156,7 +156,8 @@ class TestTruncatedRecords:
         different element, created without a word. It must be skipped instead.
         """
         system = System.from_raw(self._ieee14_with_truncated_bus2(tmp_path))
-        assert not any(bus.bus_id == 2 for bus in system.buses)
+        assert not any(bus.number == 2 for bus in system.buses)
+        assert system.get_bus("B2") is None
         assert len(system.buses) == 13
 
     def test_truncated_bus_is_reported_with_line_and_reason(self, tmp_path: Path) -> None:
@@ -374,7 +375,7 @@ class TestThirdPartyRawIsReadable:
 
     def test_bus_types(self) -> None:
         system = System.from_raw(self.THIRD_PARTY_V34)
-        assert [bus.bus_id for bus in system.get_slack_buses()] == [39]
+        assert [bus.number for bus in system.get_slack_buses()] == [39]
         assert len(system.get_pv_buses()) == 9
         assert len(system.get_pq_buses()) == 29
 
