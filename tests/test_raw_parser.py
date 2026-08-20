@@ -1,7 +1,7 @@
 """Tests for PSS/E RAW file parser.
 
 Tests the parsing functionality for PSS/E RAW format files, including the
-unified identifier scheme (grid 0.10.0): deterministic string ids, order
+unified identifier scheme (grid 0.11.0): deterministic string ids, order
 assignment, source-data round-trip fields (number, circuit_id, machine_id,
 load_id, shunt_id) and writer symmetry.
 """

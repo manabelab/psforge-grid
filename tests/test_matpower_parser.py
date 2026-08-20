@@ -2,7 +2,7 @@
 
 Tests the parsing functionality for MATPOWER format (.m) files,
 including pglib-opf benchmark cases, under the unified string id scheme
-(grid 0.10.0): deterministic type-prefix + sequence ids (B1, BR1, G1,
+(grid 0.11.0): deterministic type-prefix + sequence ids (B1, BR1, G1,
 LD1, SH1, GC1 — ids carry no connectivity), Bus.number round-trip,
 per-type order sequences, and generator_id-based cost linkage.
 """

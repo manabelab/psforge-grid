@@ -12,6 +12,10 @@ import pytest
 
 from psforge_grid.io.factories import WriterFactory
 from psforge_grid.io.protocols import IWriter
+from psforge_grid.models.branch import Branch
+from psforge_grid.models.bus import Bus
+from psforge_grid.models.generator import Generator
+from psforge_grid.models.load import Load
 from psforge_grid.models.system import System
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -176,6 +180,39 @@ class TestRawWriterRoundtrip:
         system1.to_raw(output)
         system2 = System.from_raw(output)
         assert_systems_approx_equal(system1, system2)
+
+    def test_buses_without_number_are_assigned_unused_numbers(self, tmp_path: Path) -> None:
+        """RAW needs integers; a system built by hand may have none.
+
+        Numbered buses keep theirs, the rest take the lowest unused integers in
+        list order, and every reference follows its bus.
+        """
+        system = System(
+            buses=[
+                Bus("north", bus_type=3, base_kv=66.0),
+                Bus("kept", bus_type=1, base_kv=66.0, number=2),
+                Bus("south", bus_type=1, base_kv=66.0),
+            ],
+            branches=[
+                Branch("line_a", "north", "kept", r_pu=0.0, x_pu=0.1),
+                Branch("line_b", "kept", "south", r_pu=0.0, x_pu=0.2),
+            ],
+            generators=[Generator("unit", bus_id="north", p_gen=0.8)],
+            loads=[Load("town", bus_id="south", p_load=0.8)],
+        )
+        output = tmp_path / "unnumbered.raw"
+        system.to_raw(output)
+        reparsed = System.from_raw(output)
+
+        assert [bus.number for bus in reparsed.buses] == [1, 2, 3]
+        assert [(br.from_bus_id, br.to_bus_id, br.x_pu) for br in reparsed.branches] == [
+            ("B1", "B2", 0.1),
+            ("B2", "B3", 0.2),
+        ]
+        assert reparsed.generators[0].bus_id == "B1"
+        assert reparsed.loads[0].bus_id == "B3"
+        # Writing does not number the caller's own buses
+        assert [bus.number for bus in system.buses] == [None, 2, None]
 
     def test_generator_record_keeps_rmpct_between_stat_and_pt(self, tmp_path: Path) -> None:
         """RMPCT must occupy field 15, or PT and PB are read one slot early.

@@ -141,8 +141,9 @@ Alliance for Sustainable Energy or NREL.
 
 ## Files generated here
 
-`ieee14_contingencies.psfg.json` is written for this test suite and contains no
-third-party data. It references `ieee14.psfg.json` as its base case.
+`ieee14_contingencies.psfg.json` and `ieee14_contingencies_v2.psfg.json` are written
+for this test suite and contain no third-party data. Both reference
+`ieee14.psfg.json` as their base case.
 
 ---
 
