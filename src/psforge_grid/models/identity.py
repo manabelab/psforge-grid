@@ -46,12 +46,12 @@ def validate_id(id_: str, owner: str) -> None:
         >>> validate_id("B-1", "Bus")
         Traceback (most recent call last):
         ...
-        ValueError: Invalid Bus id: 'B-1'. Identifiers must match [A-Za-z0-9_]+ (ASCII letters, digits, underscore; e.g. 'B1', 'BR1_2_1').
+        ValueError: Invalid Bus id: 'B-1'. Identifiers must match [A-Za-z0-9_]+ (ASCII letters, digits, underscore; e.g. 'B1', 'BR1').
     """
     if not isinstance(id_, str) or not ID_PATTERN.match(id_):
         raise ValueError(
             f"Invalid {owner} id: {id_!r}. Identifiers must match [A-Za-z0-9_]+ "
-            "(ASCII letters, digits, underscore; e.g. 'B1', 'BR1_2_1')."
+            "(ASCII letters, digits, underscore; e.g. 'B1', 'BR1')."
         )
 
 
@@ -60,9 +60,12 @@ def sanitize_id(raw: str) -> str:
 
     Every character outside ``[A-Za-z0-9_]`` becomes an underscore, so the
     result is always a valid identifier fragment and the transformation is
-    deterministic (same input, same output). Used by parsers and
-    :meth:`System.assign_ids` when building ids from source keys such as
-    PSS/E circuit IDs or OpenDSS names.
+    deterministic (same input, same output). A safety net for the rare
+    places that must turn an arbitrary string into an identifier, such as
+    migrating keys from a v1 JSON file. Generated element ids never embed
+    source keys: they are a type prefix plus a sequence number (``BR1``,
+    ``G3``), and source keys such as PSS/E circuit IDs stay in their own
+    round-trip fields (``circuit_id``, ``machine_id``, ...).
 
     Args:
         raw: Source-format key (may contain spaces, hyphens, etc.).
@@ -89,8 +92,9 @@ def make_unique(id_: str, used: set[str]) -> str:
             returned id.
 
     Returns:
-        ``id_`` itself if free, otherwise the first free ``id__2``,
-        ``id__3``, ... (suffix ``_2`` onward, matching "second occurrence").
+        ``id_`` itself if free, otherwise ``id_`` with the first free suffix
+        among ``_2``, ``_3``, ... appended (``"B1"`` becomes ``"B1_2"``;
+        ``_2`` marks the second occurrence).
 
     Example:
         >>> from psforge_grid.models.identity import make_unique
