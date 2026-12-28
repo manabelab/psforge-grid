@@ -91,7 +91,7 @@ The parser supports **core power flow data** for AC power flow analysis:
 | Branch Data | Yes | Yes | Transmission lines |
 | Transformer Data | Yes | Yes | Two-winding, magnetizing admittance, `is_xfmr` flag |
 
-**Not yet supported:** Area/Zone/Owner Data, DC lines, FACTS, Switched Shunts, Three-winding Transformers.
+**Not yet supported:** Area/Zone/Owner Data, DC lines, FACTS, Switched Shunts, Three-winding Transformers, transformer unit codes other than `CW=CZ=CM=1`. Where these affect the network, the parser issues a `ParseWarning` and lists it in `System.parse_report.warnings`.
 
 **Test data sources** (terms for each are recorded in [`tests/fixtures/NOTICE.md`](tests/fixtures/NOTICE.md)):
 - New England 39-bus (v34): [NatLabRockies/ParaEMT_public](https://github.com/NatLabRockies/ParaEMT_public) — BSD 3-Clause, written by PSS/E 34.8 itself

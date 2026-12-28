@@ -78,6 +78,14 @@ rewired — and `order` carries the same file position as a float.
   `supported_extensions()` therefore returns each extension once, lowercased,
   rather than listing `raw` and `RAW` separately.
 
+- PSS/E RAW: `ParseWarning` (`psforge_grid.io.errors`) when part of a file is
+  ignored or not interpreted: transformer unit codes `CW`, `CZ` and `CM` other than
+  1, three-winding transformers, and blocks that are not read (switched shunts, DC
+  lines, FACTS, impedance correction, GNE, induction machines, switching devices).
+  The values read are unchanged. The same messages are in
+  `System.parse_report.warnings`, `System.validate_detailed()` and
+  `System.to_llm_context()`.
+
 ### Fixed
 
 - **PSS/E RAW v34: lines with a blank `NAME` were read as out of service**, with
@@ -86,6 +94,9 @@ rewired — and `order` carries the same file position as a float.
   `REV` stated in the header.
 - `System.validate_detailed()` never reported a voltage above 1.2 pu as "very
   high": the 1.1 pu check caught it first. It is now an error in strict mode.
+
+- PSS/E RAW v34: records under `SYSTEM SWITCHING DEVICE DATA` were taken for
+  transformer records.
 
 ### Migration notes
 

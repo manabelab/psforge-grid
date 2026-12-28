@@ -121,6 +121,12 @@ def llm_context(system: System, *, include_components: bool, markdown: bool) -> 
         if system.parse_report.skipped_count > 10:
             lines.append(f"- ... and {system.parse_report.skipped_count - 10} more")
 
+    if system.parse_report is not None and system.parse_report.warnings:
+        lines.append("")
+        lines.append("### Source File Warnings:")
+        for warning in system.parse_report.warnings:
+            lines.append(f"- {warning}")
+
     return "\n".join(lines)
 
 

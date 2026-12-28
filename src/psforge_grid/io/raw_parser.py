@@ -79,11 +79,17 @@ from __future__ import annotations
 
 import contextlib
 import math
+import warnings
 from pathlib import Path
 from typing import Any
 
 from psforge_grid.io._id_pool import IdPool
-from psforge_grid.io.errors import FileFormatError, MalformedRecordError, UnsupportedVersionError
+from psforge_grid.io.errors import (
+    FileFormatError,
+    MalformedRecordError,
+    ParseWarning,
+    UnsupportedVersionError,
+)
 from psforge_grid.io.parse_report import ParseReportBuilder
 from psforge_grid.io.protocols import IParser
 from psforge_grid.models.branch import Branch
@@ -408,6 +414,8 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
         )
         system.branches.extend(transformer_branches)
 
+    _warn_unread_blocks(sections, builder)
+
     report = builder.build()
     system.parse_report = report
 
@@ -427,6 +435,10 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
             filepath=str(filepath),
             line_no=first.line_no,
         )
+
+    # The report alone is easy to overlook, and these values look plausible.
+    for message in report.warnings:
+        warnings.warn(f"{filepath.name}: {message}", ParseWarning, stacklevel=3)
 
     return system
 
@@ -461,6 +473,45 @@ _BLOCK_LABELS: tuple[tuple[str, str], ...] = (
     ("INDUCTION MACHINE DATA", "INDUCTION_MACHINE_DATA"),
 )
 
+#: v34 only, between BRANCH DATA and TRANSFORMER DATA. Kept out of
+#: :data:`_BLOCK_LABELS` because v33 files, whose blocks may be identified by
+#: order alone, do not have it.
+_SWITCHING_DEVICE_LABEL = ("SYSTEM SWITCHING DEVICE DATA", "SYSTEM_SWITCHING_DEVICE_DATA")
+
+#: Blocks that change the network solution but are not turned into elements.
+#: Area, zone, owner, transfer and line-grouping records do not, so leaving
+#: them out needs no warning.
+_UNREAD_NETWORK_BLOCKS = (
+    _SWITCHING_DEVICE_LABEL,
+    ("TWO-TERMINAL DC DATA", "TWO_TERMINAL_DC_DATA"),
+    ("VSC DC LINE DATA", "VSC_DC_DATA"),
+    ("IMPEDANCE CORRECTION DATA", "IMPEDANCE_CORRECTION_DATA"),
+    ("MULTI-TERMINAL DC DATA", "MULTI_TERMINAL_DC_DATA"),
+    ("FACTS DEVICE DATA", "FACTS_DATA"),
+    ("SWITCHED SHUNT DATA", "SWITCHED_SHUNT_DATA"),
+    ("GNE DEVICE DATA", "GNE_DATA"),
+    ("INDUCTION MACHINE DATA", "INDUCTION_MACHINE_DATA"),
+)
+
+
+def _warn_unread_blocks(
+    sections: dict[str, list[tuple[int, str]]], builder: ParseReportBuilder
+) -> None:
+    """Note every block that holds network data this parser does not read.
+
+    Args:
+        sections: Data blocks of the file, from :func:`_split_sections`.
+        builder: Report being filled for this parse run.
+    """
+    for label, name in _UNREAD_NETWORK_BLOCKS:
+        lines = sections.get(name)
+        if lines:
+            # Lines, not records: some of these records span several lines.
+            builder.warn(
+                f"{label}: not supported; {len(lines)} line(s) from line {lines[0][0]} "
+                "were ignored and are absent from the model"
+            )
+
 
 def _next_block(ended: str | None) -> str | None:
     """Return the block that follows ``ended``, or ``None`` at the end.
@@ -479,6 +530,8 @@ def _next_block(ended: str | None) -> str | None:
     """
     if ended is None:
         return None
+    if ended == _SWITCHING_DEVICE_LABEL[1]:
+        return "TRANSFORMER_DATA"
     names = [name for _, name in _BLOCK_LABELS]
     try:
         index = names.index(ended)
@@ -500,8 +553,9 @@ def _split_sections(lines: list[tuple[int, str]]) -> dict[str, list[tuple[int, s
         Mapping of block name to the numbered lines it contains. The case
         identification header is returned under ``"CASE_ID"``.
     """
-    markers = tuple((f"BEGIN {label}", name) for label, name in _BLOCK_LABELS)
-    end_markers = tuple((f"END OF {label}", name) for label, name in _BLOCK_LABELS)
+    labels = (*_BLOCK_LABELS, _SWITCHING_DEVICE_LABEL)
+    markers = tuple((f"BEGIN {label}", name) for label, name in labels)
+    end_markers = tuple((f"END OF {label}", name) for label, name in labels)
 
     sections: dict[str, list[tuple[int, str]]] = {}
     current_section: str | None = None
@@ -1039,6 +1093,38 @@ class _RecordLines:
         return _split_fields(self.current[1])
 
 
+#: What to report when a transformer uses an option that is read past.
+_TRANSFORMER_NOTES = {
+    "CW": "have CW other than 1. CW is not applied: tap_ratio is WINDV1/WINDV2 as written, "
+    "so it may not be in p.u. of the bus base voltages",
+    "CZ": "have CZ other than 1. CZ is not applied: r_pu and x_pu are the values as written, "
+    "so they may not be in p.u. on the system MVA base",
+    "CM": "have CM other than 1. CM is not applied: mag_g and mag_b are the values as written, "
+    "so they may not be in p.u. on the system MVA base",
+    "K": "have three windings. Only windings 1 and 2 were read, as a two-winding "
+    "transformer; the third winding is absent from the model",
+}
+
+
+def _unapplied_options(header: list[str]) -> list[str]:
+    """Return the :data:`_TRANSFORMER_NOTES` keys that apply to one transformer.
+
+    Args:
+        header: Fields of the first line of the record.
+    """
+    options = [
+        name
+        for name, index in (("CW", 4), ("CZ", 5), ("CM", 6))
+        if _optional_int(header, index, 1) != 1
+    ]
+    # With no magnetizing admittance there is nothing for CM to change.
+    if "CM" in options and not any(_optional_nonzero(header, i) for i in (7, 8)):
+        options.remove("CM")
+    if _optional_int(header, 2, 0) != 0:
+        options.append("K")
+    return options
+
+
 def _parse_transformer_data(
     lines: list[tuple[int, str]],
     builder: ParseReportBuilder,
@@ -1055,7 +1141,9 @@ def _parse_transformer_data(
     - (Optional Line 5: WINDV3, ... for 3-winding transformers)
 
     A transformer that runs off the end of the block, or whose records cannot be
-    read, is recorded in the report rather than dropped silently.
+    read, is recorded in the report rather than dropped silently. Options that
+    are not applied (CW, CZ, CM, a third winding) are noted there too, once per
+    option for the whole block.
 
     Args:
         lines: Numbered lines of the block.
@@ -1071,6 +1159,7 @@ def _parse_transformer_data(
     cursor = _RecordLines(lines)
     branches: list[Branch] = []
     order = start_order
+    unapplied: dict[str, list[int]] = {name: [] for name in _TRANSFORMER_NOTES}
 
     while cursor.remaining > 0:
         line_no, text = cursor.current
@@ -1084,7 +1173,16 @@ def _parse_transformer_data(
                 builder.skip(line_no, "TRANSFORMER DATA", str(exc), text)
             else:
                 builder.record_read()
+                for name in _unapplied_options(_split_fields(text)):
+                    unapplied[name].append(line_no)
         cursor.position += 1
+
+    for name, line_nos in unapplied.items():
+        if line_nos:
+            builder.warn(
+                f"TRANSFORMER DATA: {len(line_nos)} transformer(s), first at line "
+                f"{line_nos[0]}, {_TRANSFORMER_NOTES[name]}"
+            )
 
     return branches
 
@@ -1133,7 +1231,7 @@ def _read_transformer(cursor: _RecordLines, ids: IdPool) -> dict[str, Any]:
     winding2 = cursor.next_fields()
     windv2 = _float_or(winding2, 0, 1.0)
 
-    # Line 5: WINDV3, ... The third winding is not modelled.
+    # Line 5: WINDV3, ... Not modelled; the caller notes it in the report.
     if is_three_winding:
         cursor.next_fields()
 
