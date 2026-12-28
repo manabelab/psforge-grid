@@ -556,8 +556,10 @@ class System:
         study needs neither, so it can turn that check off. Anything else that
         only one kind of analysis needs is checked by the package that runs it.
 
-        Reading a file does not call this method. Call it before relying on the
-        data; the analysis packages do so before they calculate.
+        Reading a file runs this once and issues a ``ValidationWarning`` for
+        what it finds, without refusing the file. Call it again after changing
+        the system. The analysis packages call it before they calculate and
+        treat the findings as errors.
 
         Args:
             require_slack: Report a system without a slack bus (bus_type=3).

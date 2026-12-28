@@ -77,6 +77,9 @@ rewired — and `order` carries the same file position as a float.
 - Records that could not be read are announced with a `ParseWarning` when a file
   is loaded, in every format. They were only in `parse_report.skipped`, and a
   missing load or generator leaves nothing else to notice.
+- `System.validate()` runs when a file is loaded, and what it finds is announced
+  with a `ValidationWarning` (`psforge_grid.io.errors`). The file is not refused
+  and the data is kept as the file states it, also with `strict=True`.
 - The base case of a scenario file can be in any format `System.from_file()`
   reads. Only psforge-grid JSON was accepted before.
 

@@ -1,12 +1,13 @@
 """The last step every built-in parser shares.
 
 Reading ends the same way whatever the format: attach the report, stop if the
-caller asked for ``strict``, and say out loud what the report holds. Keeping it
-in one place is what makes the formats behave alike.
+caller asked for ``strict``, say out loud what the report holds, and warn about
+what ``System.validate()`` finds. Keeping it in one place is what makes the
+formats behave alike.
 
-The report is about the file: what was skipped or not interpreted. Whether the
-resulting system makes sense is a separate question, which the caller asks with
-``System.validate()``.
+The report is about the file: what was skipped or not interpreted. The findings
+of ``validate()`` are about the system, which the caller may go on to repair, so
+they are announced but not stored in the report.
 """
 
 from __future__ import annotations
@@ -15,13 +16,13 @@ import sys
 import warnings
 from pathlib import Path
 
-from psforge_grid.io.errors import MalformedRecordError, ParseWarning
+from psforge_grid.io.errors import MalformedRecordError, ParseWarning, ValidationWarning
 from psforge_grid.io.parse_report import ParseReportBuilder, SkippedRecord
 from psforge_grid.models.system import System
 
 _PACKAGE = __name__.partition(".")[0]
 
-#: How many skipped records a warning spells out; the report lists them all.
+#: How many skipped records or mistakes a warning spells out.
 _EXAMPLES = 3
 
 
@@ -33,7 +34,7 @@ def finish_load(
     strict: bool,
     noun: str = "record",
 ) -> System:
-    """Attach the parse report and announce its warnings.
+    """Attach the parse report, and announce its warnings and those of ``validate()``.
 
     Args:
         system: The system the parser built.
@@ -70,6 +71,10 @@ def finish_load(
     stacklevel = _caller_stacklevel()
     for message in report.warnings:
         warnings.warn(f"{Path(filepath).name}: {message}", ParseWarning, stacklevel=stacklevel)
+    errors = system.validate()
+    if errors:
+        message = _describe_mistakes(errors)
+        warnings.warn(f"{Path(filepath).name}: {message}", ValidationWarning, stacklevel=stacklevel)
     return system
 
 
@@ -83,6 +88,16 @@ def _describe_skipped(skipped: tuple[SkippedRecord, ...], noun: str) -> str:
     return (
         f"{len(skipped)} {noun}(s) could not be read and are missing from the system: "
         f"{shown}{more}. System.parse_report.skipped lists every one"
+    )
+
+
+def _describe_mistakes(errors: list[str]) -> str:
+    """Say what ``System.validate()`` found, with the first few messages."""
+    shown = "; ".join(errors[:_EXAMPLES])
+    more = f"; and {len(errors) - _EXAMPLES} more" if len(errors) > _EXAMPLES else ""
+    return (
+        f"{len(errors)} mistake(s) in the system: {shown}{more}. "
+        "The data is kept as the file states it; System.validate() lists every one"
     )
 
 

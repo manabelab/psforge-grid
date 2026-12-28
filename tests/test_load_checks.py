@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from psforge_grid.io import _registry
-from psforge_grid.io.errors import MalformedRecordError, ParseWarning
+from psforge_grid.io.errors import MalformedRecordError, ParseWarning, ValidationWarning
 from psforge_grid.io.factories import ParserFactory, WriterFactory
 from psforge_grid.models import Branch, Bus, Generator, Load, System
 from psforge_grid.models.scenario import Modification, ScenarioDefinition, ScenarioSet
@@ -61,26 +61,58 @@ def _dss(tmp_path: Path, extra: str = "") -> Path:
     return path
 
 
-class TestLoadingDoesNotValidate:
-    """Loading reports on the file; the caller validates the system."""
+class TestLoadingWarnsAboutMistakes:
+    """Loading runs validate() and warns; it does not refuse or repair the data."""
 
-    def test_a_broken_reference_is_left_to_validate(self, tmp_path: Path) -> None:
+    def test_raw(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.raw"
+        system = _system()
+        system.buses[0].bus_type = 1
+        system.to_raw(path)
+        with pytest.warns(ValidationWarning, match="tiny.raw: 1 mistake.*No slack bus"):
+            System.from_raw(path)
+
+    def test_matpower_keeps_the_data_even_when_strict(self, tmp_path: Path) -> None:
         path = tmp_path / "tiny.m"
         path.write_text(MATPOWER)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", ParseWarning)
+        with pytest.warns(ValidationWarning, match="to_bus_id 'B99' not in system"):
             system = System.from_matpower(path, strict=True)
         assert [b.to_bus_id for b in system.branches] == ["B2", "B99"]
+
+    def test_json_duplicate_id(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.psfg.json"
+        system = _system()
+        system.branches.append(Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1))
+        system.to_json(path)
+        with pytest.warns(ValidationWarning, match="Duplicate id 'BR1'"):
+            System.from_json(path)
+
+    def test_the_parse_report_is_about_the_file_only(self, tmp_path: Path) -> None:
+        """The system can be repaired later; the report would keep the old finding."""
+        path = tmp_path / "tiny.psfg.json"
+        _system(to_bus="B99").to_json(path)
+        with pytest.warns(ValidationWarning):
+            system = System.from_json(path)
         assert system.parse_report is not None
         assert system.parse_report.is_clean
-        assert system.validate() == ["Branch BR2: to_bus_id 'B99' not in system"]
+
+    def test_many_mistakes_make_one_short_warning(self, tmp_path: Path) -> None:
+        system = _system()
+        system.loads = [Load(f"LD{n}", bus_id="B99", p_load=0.1) for n in range(1, 51)]
+        path = tmp_path / "tiny.psfg.json"
+        system.to_json(path)
+        with pytest.warns(ValidationWarning) as caught:
+            System.from_json(path)
+        assert len(caught) == 1
+        assert "50 mistake(s)" in str(caught[0].message)
+        assert "and 47 more" in str(caught[0].message)
 
     @pytest.mark.parametrize(
         "name", ["ieee14.raw", "39bus.raw", "pglib_opf_case118_ieee.m", "ieee14.psfg.json"]
     )
     def test_sound_files_stay_silent(self, name: str) -> None:
         with warnings.catch_warnings():
-            warnings.simplefilter("error", ParseWarning)
+            warnings.simplefilter("error")
             System.from_file(FIXTURES / name)
 
     @pytest.mark.parametrize("method", ["from_file", "from_raw"])

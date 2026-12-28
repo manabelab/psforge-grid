@@ -94,3 +94,16 @@ class ParseWarning(UserWarning):
 
         warnings.simplefilter("error", ParseWarning)
     """
+
+
+class ValidationWarning(UserWarning):
+    """The file was read, but ``System.validate()`` finds mistakes in the system.
+
+    Every built-in parser runs ``validate()`` once after reading and issues this
+    warning instead of refusing the file, so that broken or unfinished data can
+    still be opened and repaired. The analysis packages treat the same findings
+    as errors. To silence or refuse them on load::
+
+        warnings.simplefilter("ignore", ValidationWarning)
+        warnings.simplefilter("error", ValidationWarning)
+    """
