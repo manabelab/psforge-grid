@@ -54,8 +54,29 @@ rewired — and `order` carries the same file position as a float.
   rules, updating references and diagram keys consistently.
 - `System.validate()` now checks id syntax, system-wide id uniqueness,
   GeneratorCost generator references and `case_time` format.
+- **A file format no longer has to live in this package.** `ParserFactory.register()`
+  and `WriterFactory.register()` add one at runtime, and any installed distribution
+  advertising the `psforge_grid.formats` entry-point group is registered the first
+  time anything asks the factory a question. `available_formats()`,
+  `supported_extensions()` and `System.from_file()` all see what was registered.
+- `ParserFactory.plugin_errors()` / `WriterFactory.plugin_errors()` report entry
+  points that advertised a format and failed to load. A broken plugin does not stop
+  psforge working, but it is not swallowed either: the failure is kept and warned
+  about (`FormatPluginWarning`), so a missing format has a stated cause rather than
+  presenting as "unsupported file type".
 - Docstring examples run in CI (`pytest --doctest-modules src/`, #15) with a
   root `conftest.py` injecting a small `system` into the doctest namespace.
+
+### Changed
+
+- Format selection reads from one registry instead of an `if/elif` chain. The list
+  of formats had been written out in three places -- the chain, a `_FORMATS` dict
+  the chain ignored, and a hardcoded list in `available_formats()` -- which could
+  disagree with each other.
+- **Extension matching is now case-insensitive.** `.RAW` and `.DSS` used to need
+  their own registry entries; one entry per format now covers every casing.
+  `supported_extensions()` therefore returns each extension once, lowercased,
+  rather than listing `raw` and `RAW` separately.
 
 ### Fixed
 
