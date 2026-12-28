@@ -12,7 +12,8 @@ Third-party formats arrive one of two ways:
 - explicitly, by calling :meth:`ParserFactory.register`;
 - automatically, from the ``psforge_grid.formats`` entry-point group of any
   installed distribution. The entry point must name a callable taking no
-  arguments; it is called once and is expected to register what it provides.
+  arguments that registers what it provides. It runs once for the parsers and
+  once for the writers, so registering twice must be harmless.
 
 A plugin that fails to load does not stop psforge from working, but it is not
 swallowed either: the failure is kept, reported through

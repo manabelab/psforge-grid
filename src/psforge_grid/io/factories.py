@@ -9,15 +9,11 @@ The factory pattern enables:
     - Formats supplied by other distributions, not only by this package
 
 Example:
-    These need a file on disk, so they are shown without a ``>>>`` prompt
-    rather than as doctests that cannot run::
-
-        from psforge_grid.io.factories import ParserFactory, WriterFactory
-
-        parser = ParserFactory.create("raw")          # PSS/E format
-        system = parser.parse("ieee14.raw")
-        writer = WriterFactory.create("matpower")
-        writer.write(system, "output.m")
+    >>> from psforge_grid.io.factories import ParserFactory, WriterFactory
+    >>> parser = ParserFactory.create("raw")  # PSS/E format
+    >>> system = parser.parse("ieee14.raw")  # doctest: +SKIP
+    >>> writer = WriterFactory.create("matpower")
+    >>> writer.write(system, tmp_path / "output.m")
 
 Adding a format:
     A format does not have to live in this package. Register one directly::
@@ -197,7 +193,7 @@ class ParserFactory:
 
         Example:
             >>> extensions = ParserFactory.supported_extensions()
-            >>> "raw" in extensions
+            >>> "raw" in extensions and "psfg.json" in extensions
             True
         """
         return PARSERS.extensions()
@@ -228,15 +224,11 @@ class WriterFactory:
         - "json": psforge-grid JSON format (.psfg.json)
 
     Example:
-        Writing needs a System and a destination, so this is shown without a
-        ``>>>`` prompt::
-
-            writer = WriterFactory.create("raw")
-            writer.write(system, "output.raw")
-
-            # Auto-detect from extension
-            writer = WriterFactory.from_extension(".m")
-            writer.write(system, "output.m")
+        >>> writer = WriterFactory.create("raw")
+        >>> writer.write(system, tmp_path / "output.raw")
+        >>> # Auto-detect from extension
+        >>> writer = WriterFactory.from_extension(".m")
+        >>> writer.write(system, tmp_path / "output.m")
     """
 
     @staticmethod
