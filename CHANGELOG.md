@@ -48,6 +48,7 @@ rewired — and `order` carries the same file position as a float.
   precision (`"2026"`, `"2026-08"`, `"2026-08-20T15:00"`), so a monthly
   snapshot does not need a fabricated day.
 - `System.get_element(id)` — cross-type lookup by unified id.
+- `System.elements()` — iterate over every element of every type.
 - `System.used_ids()` — every element id in the system.
 - `System.assign_ids()` — opt-in regeneration of all ids by the standard
   rules, updating references and diagram keys consistently.
@@ -62,6 +63,8 @@ rewired — and `order` carries the same file position as a float.
   a clean parse report. The record was taken for the v33 layout, so the status
   came from a rating column. Affects 0.10.0 only; the layout now follows the
   `REV` stated in the header.
+- `System.validate_detailed()` never reported a voltage above 1.2 pu as "very
+  high": the 1.1 pu check caught it first. It is now an error in strict mode.
 
 ### Migration notes
 

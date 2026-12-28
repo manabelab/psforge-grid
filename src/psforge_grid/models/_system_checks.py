@@ -119,6 +119,8 @@ def _voltage_issues(bus: Bus, strict: bool) -> list[Issue]:
         return [_issue(severe, f"Bus {bus.id}: Very low voltage {v:.3f} pu")]
     if v < 0.9:
         return [_issue("warning", f"Bus {bus.id}: Low voltage {v:.3f} pu")]
+    if v > 1.2:
+        return [_issue(severe, f"Bus {bus.id}: Very high voltage {v:.3f} pu")]
     if v > 1.1:
         return [_issue("warning", f"Bus {bus.id}: High voltage {v:.3f} pu")]
     return []
