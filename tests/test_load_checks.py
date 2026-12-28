@@ -1,7 +1,7 @@
 """Every format is checked the same way when it is loaded.
 
-A caller should not need to know which parser ran to know whether a broken
-reference is reported, whether ``strict`` works, or whether a report exists.
+A caller should not need to know which parser ran to know whether ``strict``
+works, or whether a report exists.
 """
 
 from __future__ import annotations
@@ -61,55 +61,19 @@ def _dss(tmp_path: Path, extra: str = "") -> Path:
     return path
 
 
-class TestBrokenReferencesAreReported:
-    """A branch to a bus that is not in the file is named when it is loaded."""
+class TestLoadingDoesNotValidate:
+    """Loading reports on the file; the caller validates the system."""
 
-    def test_raw(self, tmp_path: Path) -> None:
-        path = tmp_path / "tiny.raw"
-        _system().to_raw(path)
-        lines = path.read_text().splitlines()
-        row = next(i for i, x in enumerate(lines) if "BEGIN BRANCH DATA" in x.upper()) + 1
-        fields = lines[row].split(",")
-        fields[1] = "99"
-        lines[row] = ",".join(fields)
-        path.write_text("\n".join(lines) + "\n")
-
-        with pytest.warns(ParseWarning, match="to_bus_id 'B99' not in system"):
-            system = System.from_raw(path)
-        assert len(system.branches) == 1
-        assert system.parse_report is not None
-        assert not system.parse_report.is_clean
-
-    def test_matpower(self, tmp_path: Path) -> None:
+    def test_a_broken_reference_is_left_to_validate(self, tmp_path: Path) -> None:
         path = tmp_path / "tiny.m"
         path.write_text(MATPOWER)
-        with pytest.warns(ParseWarning, match="to_bus_id 'B99' not in system"):
-            system = System.from_matpower(path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ParseWarning)
+            system = System.from_matpower(path, strict=True)
         assert [b.to_bus_id for b in system.branches] == ["B2", "B99"]
-
-    def test_json(self, tmp_path: Path) -> None:
-        path = tmp_path / "tiny.psfg.json"
-        _system(to_bus="B99").to_json(path)
-        with pytest.warns(ParseWarning, match="to_bus_id 'B99' not in system"):
-            System.from_json(path)
-
-    def test_many_broken_references_make_one_short_warning(self, tmp_path: Path) -> None:
-        system = _system()
-        system.loads = [Load(f"LD{n}", bus_id="B99", p_load=0.1) for n in range(1, 51)]
-        path = tmp_path / "tiny.psfg.json"
-        system.to_json(path)
-        with pytest.warns(ParseWarning) as caught:
-            System.from_json(path)
-        assert len(caught) == 1
-        assert "50 reference(s)" in str(caught[0].message)
-        assert "and 47 more" in str(caught[0].message)
-
-    def test_strict_does_not_raise_for_a_reference(self, tmp_path: Path) -> None:
-        """The record was read; only what it points at is missing."""
-        path = tmp_path / "tiny.m"
-        path.write_text(MATPOWER)
-        with pytest.warns(ParseWarning):
-            System.from_matpower(path, strict=True)
+        assert system.parse_report is not None
+        assert system.parse_report.is_clean
+        assert system.validate() == ["Branch BR2: to_bus_id 'B99' not in system"]
 
     @pytest.mark.parametrize(
         "name", ["ieee14.raw", "39bus.raw", "pglib_opf_case118_ieee.m", "ieee14.psfg.json"]
@@ -119,10 +83,12 @@ class TestBrokenReferencesAreReported:
             warnings.simplefilter("error", ParseWarning)
             System.from_file(FIXTURES / name)
 
-    @pytest.mark.parametrize("method", ["from_file", "from_matpower"])
-    def test_the_warning_points_at_the_calling_line(self, tmp_path: Path, method: str) -> None:
-        path = tmp_path / "tiny.m"
-        path.write_text(MATPOWER)
+    @pytest.mark.parametrize("method", ["from_file", "from_raw"])
+    def test_a_warning_points_at_the_calling_line(self, tmp_path: Path, method: str) -> None:
+        path = tmp_path / "tiny.raw"
+        _system().to_raw(path)
+        header, rest = path.read_text().split("\n", 1)
+        path.write_text(",".join(header.split(",")[:2]) + "\n" + rest)  # no REV: warns
         with pytest.warns(ParseWarning) as caught:
             getattr(System, method)(path)
         assert caught[0].filename == __file__
@@ -132,8 +98,7 @@ class TestStrictReachesEveryFormat:
     def test_from_file_passes_strict_on(self, tmp_path: Path) -> None:
         path = tmp_path / "tiny.m"
         path.write_text(MATPOWER.replace(" 1 2 0.01", " 1 2 oops"))
-        with pytest.warns(ParseWarning):
-            assert len(System.from_file(path).branches) == 1
+        assert len(System.from_file(path).branches) == 1
         with pytest.raises(MalformedRecordError):
             System.from_file(path, strict=True)
 

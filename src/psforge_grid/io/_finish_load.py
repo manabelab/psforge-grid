@@ -1,9 +1,12 @@
 """The last step every built-in parser shares.
 
-Reading ends the same way whatever the format: check that the elements refer to
-buses that exist, attach the report, stop if the caller asked for ``strict``,
-and say out loud what the report holds. Keeping it in one place is what makes
-the formats behave alike.
+Reading ends the same way whatever the format: attach the report, stop if the
+caller asked for ``strict``, and say out loud what the report holds. Keeping it
+in one place is what makes the formats behave alike.
+
+The report is about the file: what was skipped or not interpreted. Whether the
+resulting system makes sense is a separate question, which the caller asks with
+``System.validate()``.
 """
 
 from __future__ import annotations
@@ -14,14 +17,9 @@ from pathlib import Path
 
 from psforge_grid.io.errors import MalformedRecordError, ParseWarning
 from psforge_grid.io.parse_report import ParseReportBuilder
-from psforge_grid.models._system_checks import reference_errors
 from psforge_grid.models.system import System
 
 _PACKAGE = __name__.partition(".")[0]
-
-#: How many broken references a warning spells out. One lost bus can break
-#: hundreds of them, and ``System.validate()`` lists them all.
-_EXAMPLES = 3
 
 
 def finish_load(
@@ -32,11 +30,7 @@ def finish_load(
     strict: bool,
     noun: str = "record",
 ) -> System:
-    """Check references, attach the parse report, and announce its warnings.
-
-    A reference to a missing bus is reported, not repaired: the element stays
-    in the system as the file states it, because guessing another bus or
-    dropping the element would hide the fault in the file.
+    """Attach the parse report and announce its warnings.
 
     Args:
         system: The system the parser built.
@@ -51,15 +45,6 @@ def finish_load(
     Raises:
         MalformedRecordError: If ``strict`` is set and a record was skipped.
     """
-    broken = reference_errors(system)
-    if broken:
-        shown = "; ".join(broken[:_EXAMPLES])
-        more = f"; and {len(broken) - _EXAMPLES} more" if len(broken) > _EXAMPLES else ""
-        builder.warn(
-            f"{len(broken)} reference(s) name an element that was not read: {shown}{more}. "
-            "The elements are kept as the file states them; System.validate() lists every one"
-        )
-
     report = builder.build()
     system.parse_report = report
 

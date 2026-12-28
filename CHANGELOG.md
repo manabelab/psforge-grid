@@ -69,9 +69,6 @@ rewired — and `order` carries the same file position as a float.
 - Docstring examples run in CI (`pytest --doctest-modules src/`, #15) with a
   root `conftest.py` injecting a small `system` into the doctest namespace.
 
-- References to elements that were not read (a branch whose bus is missing, for
-  example) are reported when a file is loaded, in `parse_report.warnings` and as
-  a `ParseWarning`. The elements are kept as the file states them.
 - `System.from_file()` and `System.from_dss()` take `strict=True`. A plugin
   parser without the argument still works; asking it for `strict=True` raises.
 - OpenDSS: `System.parse_report` is filled. It lists elements that were skipped,

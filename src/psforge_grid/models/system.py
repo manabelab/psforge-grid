@@ -556,8 +556,8 @@ class System:
         study needs neither, so it can turn that check off. Anything else that
         only one kind of analysis needs is checked by the package that runs it.
 
-        Reading a file does not call this method. It only warns about
-        references to elements that were not read.
+        Reading a file does not call this method. Call it before relying on the
+        data; the analysis packages do so before they calculate.
 
         Args:
             require_slack: Report a system without a slack bus (bus_type=3).
