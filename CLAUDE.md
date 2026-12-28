@@ -137,13 +137,13 @@ All data classes should have a `to_description()` method for LLM-readable output
 ```python
 @dataclass
 class Bus:
-    bus_id: int
+    id: str
     name: str
     base_kv: float
 
     def to_description(self) -> str:
         """Human/LLM-readable description of this bus."""
-        return f"Bus {self.bus_id} ({self.name}): {self.base_kv} kV"
+        return f"Bus {self.id} ({self.name}): {self.base_kv} kV"
 ```
 
 ---
@@ -157,7 +157,7 @@ psforge-grid's data models serve as a **universal interchange format** across mu
 ### Rules
 
 1. **Format-specific fields use `T | None = None`**: Fields that only some formats provide (e.g., `winding_connection`, `kv`, `frequency_hz`) default to `None`
-2. **Core fields use concrete types with defaults**: Fields present in all formats (e.g., `r_pu`, `x_pu`, `bus_id`) use non-optional types
+2. **Core fields use concrete types with defaults**: Fields present in all formats (e.g., `r_pu`, `x_pu`, `id`) use non-optional types
 3. **None means "not provided by the source"**, not "zero" or "unknown". Writers must handle `None` by using format-appropriate defaults
 4. **Parsers set only what the format provides**: Do not infer or calculate values that the source format does not explicitly contain
 5. **Writers fall back gracefully**: When a field is `None`, use the target format's default or omit the element
@@ -168,8 +168,9 @@ psforge-grid's data models serve as a **universal interchange format** across mu
 @dataclass
 class Branch:
     # Core fields (all formats provide these)
-    from_bus: int
-    to_bus: int
+    id: str
+    from_bus_id: str                        # Bus.id reference
+    to_bus_id: str
     r_pu: float = 0.0
     x_pu: float = 0.01
 
