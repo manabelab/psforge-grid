@@ -2,10 +2,17 @@ name: Tests
 
 on:
   push:
-    branches: [ develop, 'feature/**' ]
+    # Feature branches are tested through their pull request. Listing them here
+    # as well ran the whole matrix twice for every push.
+    branches: [ develop ]
   pull_request:
     branches: [ main, develop ]
   workflow_dispatch:
+
+# A newer push to the same branch or pull request replaces the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
