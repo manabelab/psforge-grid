@@ -80,6 +80,7 @@ from __future__ import annotations
 import contextlib
 import math
 from pathlib import Path
+from typing import Any
 
 from psforge_grid.io._id_pool import IdPool
 from psforge_grid.io.errors import FileFormatError, MalformedRecordError, UnsupportedVersionError
@@ -987,6 +988,57 @@ def _parse_branch_data(
     return branches
 
 
+def _optional_nonzero(fields: list[str], index: int) -> float | None:
+    """Read a field where absent, unreadable and 0 all mean "not given"."""
+    if len(fields) > index:
+        with contextlib.suppress(ValueError):
+            return float(fields[index]) or None
+    return None
+
+
+def _optional_positive(fields: list[str], index: int) -> float | None:
+    """Like :func:`_optional_nonzero`, with negative values "not given" too."""
+    value = _optional_nonzero(fields, index)
+    return value if value is not None and value > 0 else None
+
+
+def _float_or(fields: list[str], index: int, default: float) -> float:
+    """Read a field that may be absent. Present but unreadable raises ValueError."""
+    return float(fields[index]) if len(fields) > index else default
+
+
+class _RecordLines:
+    """Cursor over the lines of a block whose records span several lines."""
+
+    def __init__(self, lines: list[tuple[int, str]]) -> None:
+        self._lines = lines
+        self.position = 0
+
+    @property
+    def remaining(self) -> int:
+        """Number of lines from the current one to the end of the block."""
+        return len(self._lines) - self.position
+
+    @property
+    def current(self) -> tuple[int, str]:
+        """Line number and stripped text of the current line."""
+        line_no, text = self._lines[self.position]
+        return line_no, text.strip()
+
+    def next_fields(self) -> list[str]:
+        """Move to the next line, past one "@" comment, and split it.
+
+        Raises:
+            _RecordError: If the block ends first.
+        """
+        self.position += 1
+        if self.remaining > 0 and self.current[1].startswith("@"):
+            self.position += 1
+        if self.remaining <= 0:
+            raise _RecordError("the block ends in the middle of the record")
+        return _split_fields(self.current[1])
+
+
 def _parse_transformer_data(
     lines: list[tuple[int, str]],
     builder: ParseReportBuilder,
@@ -1016,172 +1068,96 @@ def _parse_transformer_data(
     Returns:
         The transformers that could be read, as branches.
     """
-    branches = []
-    order = start_order - 1.0
-    i = 0
+    cursor = _RecordLines(lines)
+    branches: list[Branch] = []
+    order = start_order
 
-    while i < len(lines):
-        record_line_no, line = lines[i]
-        line = line.strip()
-        if not line or line.startswith("@"):
-            i += 1
-            continue
-
-        try:
-            # Line 1: Header with I, J, K, CKT, ...
-            fields1 = _split_fields(line)
-
-            from_num = _required_int(fields1, 0, "I")
-            to_num = _required_int(fields1, 1, "J")
-            k_bus = _required_int(fields1, 2, "K")  # 0 = two-winding
-            circuit_id = fields1[3] if len(fields1) > 3 and fields1[3] != "" else "1"
-
-            # MAG1 (magnetizing G) at position 7, MAG2 (magnetizing B) at position 8
-            mag_g = None
-            mag_b = None
-            if len(fields1) > 7:
-                with contextlib.suppress(ValueError):
-                    val = float(fields1[7])
-                    if val != 0.0:
-                        mag_g = val
-            if len(fields1) > 8:
-                with contextlib.suppress(ValueError):
-                    val = float(fields1[8])
-                    if val != 0.0:
-                        mag_b = val
-
-            # STAT is typically at position 11 in v34
-            status = 1
-            if len(fields1) > 11:
-                with contextlib.suppress(ValueError):
-                    status = int(fields1[11])
-
-            # Determine number of windings
-            is_three_winding = k_bus != 0
-            num_data_lines = 5 if is_three_winding else 4
-
-            # Check if we have enough lines
-            if i + num_data_lines - 1 >= len(lines):
-                builder.skip(
-                    record_line_no,
-                    "TRANSFORMER DATA",
-                    f"record needs {num_data_lines} lines but the block ends first",
-                    line,
-                )
-                break
-
-            # Line 2: Impedance data (R1-2, X1-2, SBASE1-2, ...)
-            i += 1
-            line2 = lines[i][1].strip()
-            if line2.startswith("@"):
-                i += 1
-                if i >= len(lines):
-                    break
-                line2 = lines[i][1].strip()
-
-            fields2 = _split_fields(line2)
-            r_pu = float(fields2[0]) if len(fields2) > 0 else 0.0
-            x_pu = float(fields2[1]) if len(fields2) > 1 else 0.0
-
-            # SBASE1-2 (transformer rated MVA) at position 2
-            sbase_mva = None
-            if len(fields2) > 2:
-                with contextlib.suppress(ValueError):
-                    val = float(fields2[2])
-                    if val > 0:
-                        sbase_mva = val
-
-            # Line 3: Winding 1 data (WINDV1, NOMV1, ANG1, RATE1-1, ...)
-            i += 1
-            line3 = lines[i][1].strip()
-            if line3.startswith("@"):
-                i += 1
-                if i >= len(lines):
-                    break
-                line3 = lines[i][1].strip()
-
-            fields3 = _split_fields(line3)
-            windv1 = float(fields3[0]) if len(fields3) > 0 else 1.0
-            nomv1 = None
-            if len(fields3) > 1:
-                with contextlib.suppress(ValueError):
-                    val = float(fields3[1])
-                    if val > 0:
-                        nomv1 = val
-            ang1_deg = float(fields3[2]) if len(fields3) > 2 else 0.0
-            ang1_rad = ang1_deg * math.pi / 180.0
-
-            # Rate from winding 1 data
-            rate_a = None
-            if len(fields3) > 3:
-                rate_val = float(fields3[3])
-                if rate_val > 0:
-                    rate_a = rate_val
-
-            # Line 4: Winding 2 data (WINDV2, NOMV2, ...)
-            i += 1
-            line4 = lines[i][1].strip()
-            if line4.startswith("@"):
-                i += 1
-                if i >= len(lines):
-                    break
-                line4 = lines[i][1].strip()
-
-            fields4 = _split_fields(line4)
-            windv2 = float(fields4[0]) if len(fields4) > 0 else 1.0
-            nomv2 = None
-            if len(fields4) > 1:
-                with contextlib.suppress(ValueError):
-                    val = float(fields4[1])
-                    if val > 0:
-                        nomv2 = val
-
-            # Calculate effective tap ratio
-            tap_ratio = windv1 / windv2 if windv2 != 0 else windv1
-
-            # Infer winding connection from shift angle
-            winding_connection = None
-            if abs(ang1_rad) > 0.1:  # ~5.7 degrees threshold
-                winding_connection = "delta-wye" if ang1_rad > 0 else "wye-delta"
-            # Note: wye-wye vs delta-delta cannot be distinguished from angle alone
-
-            # Skip winding 3 line for 3-winding transformers
-            if is_three_winding:
-                i += 1
-                line5 = lines[i][1].strip()
-                if line5.startswith("@"):
-                    i += 1
-
-            order += 1.0
-            branch = Branch(
-                ids.take(f"BR{int(order)}"),
-                from_bus_id=ids.bus_ref(from_num),
-                to_bus_id=ids.bus_ref(to_num),
-                r_pu=r_pu,
-                x_pu=x_pu,
-                b_pu=0.0,  # Transformers have no line charging
-                tap_ratio=tap_ratio,
-                shift_angle=ang1_rad,
-                rate_a=rate_a,
-                status=status,
-                circuit_id=circuit_id,
-                winding_connection=winding_connection,
-                nomv_from=nomv1,
-                nomv_to=nomv2,
-                sbase_mva=sbase_mva,
-                mag_g=mag_g,
-                mag_b=mag_b,
-                is_xfmr=True,
-                order=order,
-            )
-            branches.append(branch)
-            builder.record_read()
-
-            i += 1
-
-        except (_RecordError, IndexError, ValueError) as exc:
-            builder.skip(record_line_no, "TRANSFORMER DATA", str(exc) or type(exc).__name__, line)
-            i += 1
-            continue
+    while cursor.remaining > 0:
+        line_no, text = cursor.current
+        if text and not text.startswith("@"):
+            try:
+                values = _read_transformer(cursor, ids)
+                # A record the model rejects still uses up its position.
+                id_, position, order = ids.take(f"BR{int(order)}"), order, order + 1.0
+                branches.append(Branch(id_, order=position, **values))
+            except (_RecordError, ValueError) as exc:
+                builder.skip(line_no, "TRANSFORMER DATA", str(exc), text)
+            else:
+                builder.record_read()
+        cursor.position += 1
 
     return branches
+
+
+def _read_transformer(cursor: _RecordLines, ids: IdPool) -> dict[str, Any]:
+    """Read one transformer, leaving the cursor on the last line of its record.
+
+    Args:
+        cursor: Positioned on the first line of the record.
+        ids: Id pool of this parse run.
+
+    Returns:
+        The :class:`Branch` fields of the transformer, except ``id`` and ``order``.
+
+    Raises:
+        _RecordError: If a required field is missing or the block ends first.
+        ValueError: If a field is present but unreadable.
+    """
+    # Line 1: I, J, K, CKT, CW, CZ, CM, MAG1, MAG2, NMETR, NAME, STAT, ...
+    header = _split_fields(cursor.current[1])
+    from_num = _required_int(header, 0, "I")
+    to_num = _required_int(header, 1, "J")
+    is_three_winding = _required_int(header, 2, "K") != 0
+    status = 1
+    if len(header) > 11:
+        with contextlib.suppress(ValueError):
+            status = int(header[11])
+
+    line_count = 5 if is_three_winding else 4
+    if cursor.remaining < line_count:
+        cursor.position += cursor.remaining  # nothing after this can be a whole record
+        raise _RecordError(f"record needs {line_count} lines but the block ends first")
+
+    # Line 2: R1-2, X1-2, SBASE1-2, ...
+    impedance = cursor.next_fields()
+    r_pu = _float_or(impedance, 0, 0.0)
+    x_pu = _float_or(impedance, 1, 0.0)
+
+    # Line 3: WINDV1, NOMV1, ANG1, RATE1-1, ...
+    winding1 = cursor.next_fields()
+    windv1 = _float_or(winding1, 0, 1.0)
+    shift_angle = _float_or(winding1, 2, 0.0) * math.pi / 180.0
+    rate_a = _float_or(winding1, 3, 0.0)
+
+    # Line 4: WINDV2, NOMV2, ...
+    winding2 = cursor.next_fields()
+    windv2 = _float_or(winding2, 0, 1.0)
+
+    # Line 5: WINDV3, ... The third winding is not modelled.
+    if is_three_winding:
+        cursor.next_fields()
+
+    # Wye-wye and delta-delta cannot be told apart from the angle alone.
+    winding_connection = None
+    if abs(shift_angle) > 0.1:  # ~5.7 degrees
+        winding_connection = "delta-wye" if shift_angle > 0 else "wye-delta"
+
+    return {
+        "from_bus_id": ids.bus_ref(from_num),
+        "to_bus_id": ids.bus_ref(to_num),
+        "r_pu": r_pu,
+        "x_pu": x_pu,
+        "b_pu": 0.0,  # Transformers have no line charging
+        "tap_ratio": windv1 / windv2 if windv2 != 0 else windv1,
+        "shift_angle": shift_angle,
+        "rate_a": rate_a if rate_a > 0 else None,
+        "status": status,
+        "circuit_id": header[3] if len(header) > 3 and header[3] != "" else "1",
+        "winding_connection": winding_connection,
+        "nomv_from": _optional_positive(winding1, 1),
+        "nomv_to": _optional_positive(winding2, 1),
+        "sbase_mva": _optional_positive(impedance, 2),
+        "mag_g": _optional_nonzero(header, 7),
+        "mag_b": _optional_nonzero(header, 8),
+        "is_xfmr": True,
+    }
