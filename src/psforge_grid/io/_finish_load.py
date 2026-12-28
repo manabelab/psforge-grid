@@ -16,10 +16,13 @@ import warnings
 from pathlib import Path
 
 from psforge_grid.io.errors import MalformedRecordError, ParseWarning
-from psforge_grid.io.parse_report import ParseReportBuilder
+from psforge_grid.io.parse_report import ParseReportBuilder, SkippedRecord
 from psforge_grid.models.system import System
 
 _PACKAGE = __name__.partition(".")[0]
+
+#: How many skipped records a warning spells out; the report lists them all.
+_EXAMPLES = 3
 
 
 def finish_load(
@@ -46,8 +49,6 @@ def finish_load(
         MalformedRecordError: If ``strict`` is set and a record was skipped.
     """
     report = builder.build()
-    system.parse_report = report
-
     if strict and report.skipped:
         first = report.skipped[0]
         # Formats without line numbers identify the record by its section.
@@ -58,11 +59,31 @@ def finish_load(
             line_no=first.line_no or None,
         )
 
+    if report.skipped:
+        # A lost load or generator breaks no reference, so System.validate()
+        # cannot notice it. This is the only place that can.
+        builder.warn(_describe_skipped(report.skipped, noun))
+        report = builder.build()
+    system.parse_report = report
+
     # The report alone is easy to overlook, and the values look plausible.
     stacklevel = _caller_stacklevel()
     for message in report.warnings:
         warnings.warn(f"{Path(filepath).name}: {message}", ParseWarning, stacklevel=stacklevel)
     return system
+
+
+def _describe_skipped(skipped: tuple[SkippedRecord, ...], noun: str) -> str:
+    """Say how many records are missing from the system, with the first few reasons."""
+    shown = "; ".join(
+        f"{record.section}{f' line {record.line_no}' if record.line_no else ''}: {record.reason}"
+        for record in skipped[:_EXAMPLES]
+    )
+    more = f"; and {len(skipped) - _EXAMPLES} more" if len(skipped) > _EXAMPLES else ""
+    return (
+        f"{len(skipped)} {noun}(s) could not be read and are missing from the system: "
+        f"{shown}{more}. System.parse_report.skipped lists every one"
+    )
 
 
 def _caller_stacklevel() -> int:

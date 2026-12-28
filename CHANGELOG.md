@@ -74,6 +74,9 @@ rewired — and `order` carries the same file position as a float.
 - OpenDSS: `System.parse_report` is filled. It lists elements that were skipped,
   and warns about windings beyond the second, additional Vsources, and power
   elements that are not read (PVSystem, Storage, and others).
+- Records that could not be read are announced with a `ParseWarning` when a file
+  is loaded, in every format. They were only in `parse_report.skipped`, and a
+  missing load or generator leaves nothing else to notice.
 - The base case of a scenario file can be in any format `System.from_file()`
   reads. Only psforge-grid JSON was accepted before.
 

@@ -201,6 +201,23 @@ systems = ScenarioSet.from_json("contingencies.psfg.json").resolve()
 
 </details>
 
+## Reading and Validation
+
+Reading a file and checking the system are separate steps.
+
+| Step | What it tells you | How |
+|------|-------------------|-----|
+| **Read** | How the file was read: records skipped, data not interpreted | `ParseWarning` and `System.parse_report`. `strict=True` raises if a record was skipped |
+| **Validate** | Whether the system has a clear mistake: broken references, duplicate ids, no slack bus | `System.validate()`. Reading does not call it |
+| **Analysis** | Whether the data is fit for that analysis | Each analysis package, before it calculates |
+
+```python
+system = System.from_raw("ieee14.raw")
+errors = system.validate()  # [] when nothing is wrong
+```
+
+psforge-grid checks only what is wrong for any use of the data. What a power flow or a short-circuit study needs beyond that belongs to the package that runs it. psforge-flow and psforge-fault call `System.validate()` themselves and raise `ValueError` instead of calculating with broken data; their `validate_system=False` setting turns that call off. With any other tool, call it yourself before you calculate. A study that needs no slack bus can pass `require_slack=False`.
+
 ## LLM Affinity Design
 
 > **"Pickaxe in the Gold Rush"** - psforge is designed for seamless LLM integration.

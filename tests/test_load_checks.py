@@ -94,11 +94,52 @@ class TestLoadingDoesNotValidate:
         assert caught[0].filename == __file__
 
 
+class TestSkippedRecordsAreAnnounced:
+    """A lost load breaks no reference, so only the loader can notice it."""
+
+    def test_raw_load(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.raw"
+        _system().to_raw(path)
+        lines = path.read_text().splitlines()
+        row = next(i for i, x in enumerate(lines) if "BEGIN LOAD DATA" in x.upper()) + 1
+        lines[row] = "oops" + lines[row]
+        path.write_text("\n".join(lines) + "\n")
+
+        with pytest.warns(ParseWarning, match=r"1 record\(s\) could not be read.*LOAD DATA"):
+            system = System.from_raw(path)
+        assert system.loads == []
+        assert system.validate() == []
+
+    def test_matpower(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.m"
+        path.write_text(MATPOWER.replace(" 1 2 0.01", " 1 2 oops"))
+        with pytest.warns(ParseWarning, match=r"1 row\(s\) could not be read.*'oops'"):
+            System.from_matpower(path)
+
+    def test_many_skipped_records_make_one_short_warning(self, tmp_path: Path) -> None:
+        system = _system()
+        system.loads = [Load(f"LD{n}", bus_id="B2", p_load=0.1) for n in range(1, 51)]
+        path = tmp_path / "tiny.psfg.json"
+        system.to_json(path)
+        data = json.loads(path.read_text())
+        for load in data["loads"]:
+            load["p_load"] = None
+            load["bogus"] = 1
+        path.write_text(json.dumps(data))
+        with pytest.warns(ParseWarning) as caught:
+            loaded = System.from_json(path)
+        assert loaded.loads == []
+        assert len(caught) == 1
+        assert "50 element(s)" in str(caught[0].message)
+        assert "and 47 more" in str(caught[0].message)
+
+
 class TestStrictReachesEveryFormat:
     def test_from_file_passes_strict_on(self, tmp_path: Path) -> None:
         path = tmp_path / "tiny.m"
         path.write_text(MATPOWER.replace(" 1 2 0.01", " 1 2 oops"))
-        assert len(System.from_file(path).branches) == 1
+        with pytest.warns(ParseWarning):
+            assert len(System.from_file(path).branches) == 1
         with pytest.raises(MalformedRecordError):
             System.from_file(path, strict=True)
 
