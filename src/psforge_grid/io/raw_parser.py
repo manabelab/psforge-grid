@@ -363,7 +363,9 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     sections = _split_sections(lines)
 
     # Parse CASE IDENTIFICATION section for base MVA and case title
-    base_mva, case_title = _parse_case_id(sections.get("CASE_ID", []), builder, str(filepath))
+    base_mva, case_title, revision = _parse_case_id(
+        sections.get("CASE_ID", []), builder, str(filepath)
+    )
     system.base_mva = base_mva
     if case_title:
         system.description = case_title
@@ -392,7 +394,7 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
 
     # Parse BRANCH DATA section
     if "BRANCH_DATA" in sections:
-        system.branches = _parse_branch_data(sections["BRANCH_DATA"], builder, ids)
+        system.branches = _parse_branch_data(sections["BRANCH_DATA"], builder, ids, revision)
 
     # Parse TRANSFORMER DATA section (v34 format). Transformers are Branch
     # elements too, so they continue the branch sequence.
@@ -577,7 +579,7 @@ def _parse_case_id(
     lines: list[tuple[int, str]],
     builder: ParseReportBuilder,
     filepath: str,
-) -> tuple[float, str]:
+) -> tuple[float, str, int | None]:
     """Read the case identification header and check the file is one we can read.
 
     PSS/E RAW header (v33)::
@@ -592,7 +594,8 @@ def _parse_case_id(
         filepath: Path of the file, used in error messages.
 
     Returns:
-        ``(base_mva, case_title)``.
+        ``(base_mva, case_title, revision)``. ``revision`` is None when the
+        header does not state a readable one.
 
     Raises:
         FileFormatError: If the header is unreadable, if IC is not 0 (the file
@@ -603,6 +606,7 @@ def _parse_case_id(
     """
     base_mva = 100.0
     case_title = ""
+    revision: int | None = None
 
     if not lines:
         raise FileFormatError("the file has no case identification header", filepath=filepath)
@@ -668,7 +672,7 @@ def _parse_case_id(
             title_parts.append(stripped)
     case_title = " ".join(title_parts).strip()
 
-    return base_mva, case_title
+    return base_mva, case_title, revision
 
 
 def _parse_bus_data(
@@ -902,7 +906,10 @@ def _parse_generator_data(
 
 
 def _parse_branch_data(
-    lines: list[tuple[int, str]], builder: ParseReportBuilder, ids: IdPool
+    lines: list[tuple[int, str]],
+    builder: ParseReportBuilder,
+    ids: IdPool,
+    revision: int | None = None,
 ) -> list[Branch]:
     """Parse the BRANCH DATA block (v33 and v34 layouts).
 
@@ -911,13 +918,17 @@ def _parse_branch_data(
         v33: I, J, CKT, R, X, B, RATEA, RATEB, RATEC, GI, BI, GJ, BJ, ST, ...
         v34: I, J, CKT, R, X, B, NAME, RATE1..RATE12, GI, BI, GJ, BJ, STAT, ...
 
-    v34 inserts ``NAME`` at index 6, so the layout is told apart by whether that
-    field reads as a number.
+    v34 inserts ``NAME`` at index 6. The header's REV says which layout applies.
+    The fields alone do not: a blank NAME looks like an omitted RATEA, and
+    reading a v34 record as v33 takes the status from a rating column, which
+    opens every line in the file. Without a REV, a NAME that is not a number or
+    a record longer than v33 allows (24 fields) means v34.
 
     Args:
         lines: Numbered lines of the block.
         builder: Report being filled for this parse run.
         ids: Id pool of this parse run. Each branch gets ``BR{n}``.
+        revision: REV from the header, or None if it states none.
 
     Returns:
         The branches that could be read.
@@ -941,9 +952,8 @@ def _parse_branch_data(
 
         b_pu = _optional_number(fields, 5, 0.0)
 
-        # v34 puts NAME where v33 puts RATEA; a non-numeric field 6 means v34.
-        is_v34 = False
-        if len(fields) > 6 and fields[6] != "":
+        is_v34 = revision == 34 or len(fields) > 24
+        if not is_v34 and len(fields) > 6 and fields[6] != "":
             try:
                 float(fields[6])
             except ValueError:

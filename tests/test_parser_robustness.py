@@ -373,6 +373,38 @@ class TestThirdPartyRawIsReadable:
         assert len(system.branches) == 46
         assert len(system.shunts) == 2
 
+    def test_lines_with_blank_names_are_in_service(self) -> None:
+        """Every line here has STAT=1 and a blank NAME.
+
+        The blank used to pass for a v33 record, whose STAT column holds a
+        rating in v34: all 34 lines came back out of service, with a clean
+        report.
+        """
+        system = System.from_raw(self.THIRD_PARTY_V34)
+        assert [branch.status for branch in system.branches] == [1] * 46
+        # RATE1..RATE3 are 0, 0, 1 on every line; 0 means "no rating given"
+        lines = [branch for branch in system.branches if not branch.is_xfmr]
+        assert {(ln.rate_a, ln.rate_b, ln.rate_c) for ln in lines} == {(None, None, 1.0)}
+
+    @pytest.mark.parametrize("header_rev", [" 34,", "   ,"])
+    @pytest.mark.parametrize("name", ["", "L1", "101"])
+    def test_v34_status_is_read_whatever_the_name(
+        self, tmp_path: Path, header_rev: str, name: str
+    ) -> None:
+        """STAT comes from the v34 column for a blank, textual or numeric NAME."""
+        lines = self.THIRD_PARTY_V34.read_text().splitlines()
+        header = next(i for i, line in enumerate(lines) if line.startswith("0,"))
+        lines[header] = lines[header].replace(" 34,", header_rev, 1)
+        first = next(i for i, line in enumerate(lines) if "BEGIN BRANCH DATA" in line) + 2
+        for offset, stat in enumerate(("0", "1")):
+            parts = lines[first + offset].split(",")
+            parts[6], parts[23] = f"'{name}'", stat
+            # Owner fields are optional in v33 and v34; real files often carry them
+            parts += ["1", "1.0"]
+            lines[first + offset] = ",".join(parts)
+        system = System.from_raw(_write(tmp_path, "named.raw", "\n".join(lines) + "\n"))
+        assert [branch.status for branch in system.branches[:2]] == [0, 1]
+
     def test_bus_types(self) -> None:
         system = System.from_raw(self.THIRD_PARTY_V34)
         assert [bus.number for bus in system.get_slack_buses()] == [39]

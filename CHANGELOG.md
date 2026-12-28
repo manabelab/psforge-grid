@@ -56,6 +56,13 @@ rewired — and `order` carries the same file position as a float.
 - Docstring examples run in CI (`pytest --doctest-modules src/`, #15) with a
   root `conftest.py` injecting a small `system` into the doctest namespace.
 
+### Fixed
+
+- **PSS/E RAW v34: lines with a blank `NAME` were read as out of service**, with
+  a clean parse report. The record was taken for the v33 layout, so the status
+  came from a rating column. Affects 0.10.0 only; the layout now follows the
+  `REV` stated in the header.
+
 ### Migration notes
 
 - Packages that depend on psforge-grid's data model must either migrate or cap
