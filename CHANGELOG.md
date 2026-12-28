@@ -32,6 +32,9 @@ rewired — and `order` carries the same file position as a float.
 | GeneratorCost | `gen_index: int` (list position) | `generator_id: str` (survives reordering) |
 | DiagramData | `dict[int, ...]` / `dict[tuple, ...]` keys | keyed by element `id` strings |
 
+- `System.validate()` no longer reports a missing slack bus unless asked with
+  `validate(require_slack=True)`. A power flow needs a slack bus, a short-circuit
+  study does not, so the default covers only what is wrong for every use.
 - `System.get_bus()` / `get_bus_index()` / `get_bus_ids()` /
   `get_bus_generators()` and friends take/return string ids.
 - psforge-grid JSON format version is now **2.0**. Version 1.x files are
@@ -111,6 +114,9 @@ rewired — and `order` carries the same file position as a float.
   a clean parse report. The record was taken for the v33 layout, so the status
   came from a rating column. Affects 0.10.0 only; the layout now follows the
   `REV` stated in the header.
+- `System.validate_detailed()`, and `psforge-grid validate` which uses it, did not
+  report what `System.validate()` finds: a file with duplicate ids passed. These
+  are now errors.
 - `System.validate_detailed()` never reported a voltage above 1.2 pu as "very
   high": the 1.1 pu check caught it first. It is now an error in strict mode.
 

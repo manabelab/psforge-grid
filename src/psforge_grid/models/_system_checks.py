@@ -25,10 +25,10 @@ def _issue(level: str, message: str) -> Issue:
     return {"level": level, "message": message}
 
 
-def structural_errors(system: System) -> list[str]:
+def structural_errors(system: System, *, require_slack: bool = False) -> list[str]:
     """Run the checks of :meth:`System.validate`."""
     errors = _id_errors(system)
-    if not system.get_slack_buses():
+    if require_slack and not system.get_slack_buses():
         errors.append("No slack bus (bus_type=3) found")
     errors += reference_errors(system)
     if system.case_time is not None and not CASE_TIME_PATTERN.match(system.case_time):
@@ -83,7 +83,8 @@ def reference_errors(system: System) -> list[str]:
 
 def detailed_issues(system: System, strict: bool) -> list[Issue]:
     """Run the checks of :meth:`System.validate_detailed`."""
-    issues = _slack_issues(system)
+    issues = [_issue("error", message) for message in structural_errors(system)]
+    issues += _slack_issues(system)
     if system.parse_report is not None:
         issues += [_issue("warning", message) for message in system.parse_report.warnings]
     for bus in system.buses:

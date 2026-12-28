@@ -538,21 +538,29 @@ class System:
     # Validation
     # =========================================================================
 
-    def validate(self) -> list[str]:
-        """Validate system consistency.
+    def validate(self, *, require_slack: bool = False) -> list[str]:
+        """Check for mistakes that are wrong whatever the data is used for.
 
-        Checks structural integrity of the system data, including:
+        Checks structural integrity of the system data:
         - Element id syntax ([A-Za-z0-9_]+; catches data loaded around
           __post_init__, e.g. hand-edited JSON)
         - Duplicate ids across ALL element types (system-wide uniqueness)
-        - Slack bus existence
         - Branch bus references (from_bus_id, to_bus_id)
         - Generator, load, and shunt bus references
         - GeneratorCost generator references (generator_id)
         - case_time format (ISO-8601, partial precision allowed)
 
-        Returns a list of error messages. An empty list means the system
-        is valid and ready for power flow calculation.
+        A missing slack bus is not such a mistake: a power flow needs one, a
+        short-circuit study does not. Ask for that check with
+        ``require_slack=True``. Anything else that only one kind of analysis
+        needs is checked by the package that runs the analysis.
+
+        Reading a file does not call this method. It only warns about
+        references to elements that were not read.
+
+        Args:
+            require_slack: Also report a system without a slack bus
+                (bus_type=3).
 
         Returns:
             List of validation error messages. Empty list means valid.
@@ -565,14 +573,21 @@ class System:
             ... else:
             ...     print("System is valid")
             System is valid
+
+            >>> from psforge_grid.models import Bus, System
+            >>> no_slack = System(buses=[Bus("B1", bus_type=1)])
+            >>> no_slack.validate()
+            []
+            >>> no_slack.validate(require_slack=True)
+            ['No slack bus (bus_type=3) found']
         """
-        return _system_checks.structural_errors(self)
+        return _system_checks.structural_errors(self, require_slack=require_slack)
 
     def validate_detailed(self, strict: bool = False) -> list[dict[str, str]]:
         """Run detailed validation checks on the system.
 
-        Performs comprehensive validation including structural integrity,
-        voltage magnitude ranges, PV bus generator presence, and branch
+        Performs comprehensive validation including everything validate()
+        checks (as errors), slack bus existence, voltage magnitude ranges, PV bus generator presence, and branch
         impedance sign checks. In strict mode, additional checks such as
         isolated bus detection are enabled, and some warnings are elevated
         to errors.

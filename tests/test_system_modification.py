@@ -193,11 +193,25 @@ class TestSystemValidation:
         errors = small_system.validate()
         assert errors == []
 
-    def test_validate_missing_slack(self) -> None:
-        """System without slack bus is detected."""
+    def test_validate_ignores_missing_slack_by_default(self) -> None:
+        """A short-circuit study needs no slack bus, so its absence is not an error."""
         system = System(buses=[Bus("B1", bus_type=1)])
-        errors = system.validate()
-        assert any("slack" in e.lower() for e in errors)
+        assert system.validate() == []
+
+    def test_validate_missing_slack_when_required(self) -> None:
+        """require_slack=True reports a system without a slack bus."""
+        system = System(buses=[Bus("B1", bus_type=1)])
+        assert system.validate(require_slack=True) == ["No slack bus (bus_type=3) found"]
+
+    def test_validate_require_slack_accepts_system_with_slack(self, ieee14_system: System) -> None:
+        """require_slack=True adds nothing when a slack bus exists."""
+        assert ieee14_system.validate(require_slack=True) == []
+
+    def test_validate_detailed_reports_structural_errors(self) -> None:
+        """validate_detailed() includes what validate() finds, as errors."""
+        system = System(buses=[Bus("B1", bus_type=3), Bus("B1", bus_type=1)])
+        errors = [i["message"] for i in system.validate_detailed() if i["level"] == "error"]
+        assert errors == ["Duplicate id 'B1': used by Bus and Bus"]
 
     def test_validate_duplicate_bus(self, ieee14_system: System) -> None:
         """Duplicate bus id is detected."""
@@ -306,8 +320,8 @@ class TestSystemValidation:
             branches=[Branch("BR99", "B1", "B99", r_pu=0.01, x_pu=0.05)],  # dangling
             generators=[Generator("G88", bus_id="B88", p_gen=0.5)],  # dangling
         )
-        errors = system.validate()
-        assert len(errors) >= 3  # slack + branch to_bus + generator bus
+        errors = system.validate(require_slack=True)
+        assert len(errors) == 3  # slack + branch to_bus + generator bus
 
 
 class TestGridAccessWorkflow:
