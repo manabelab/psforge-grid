@@ -32,9 +32,6 @@ rewired — and `order` carries the same file position as a float.
 | GeneratorCost | `gen_index: int` (list position) | `generator_id: str` (survives reordering) |
 | DiagramData | `dict[int, ...]` / `dict[tuple, ...]` keys | keyed by element `id` strings |
 
-- `System.validate()` no longer reports a missing slack bus unless asked with
-  `validate(require_slack=True)`. A power flow needs a slack bus, a short-circuit
-  study does not, so the default covers only what is wrong for every use.
 - `System.get_bus()` / `get_bus_index()` / `get_bus_ids()` /
   `get_bus_generators()` and friends take/return string ids.
 - psforge-grid JSON format version is now **2.0**. Version 1.x files are
@@ -57,6 +54,8 @@ rewired — and `order` carries the same file position as a float.
   rules, updating references and diagram keys consistently.
 - `System.validate()` now checks id syntax, system-wide id uniqueness,
   GeneratorCost generator references and `case_time` format.
+- `System.validate(require_slack=False)` leaves out the slack bus check, for
+  short-circuit studies, which need no slack bus. The default still checks it.
 - **A file format no longer has to live in this package.** `ParserFactory.register()`
   and `WriterFactory.register()` add one at runtime, and any installed distribution
   advertising the `psforge_grid.formats` entry-point group is registered the first

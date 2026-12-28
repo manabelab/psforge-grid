@@ -193,19 +193,21 @@ class TestSystemValidation:
         errors = small_system.validate()
         assert errors == []
 
-    def test_validate_ignores_missing_slack_by_default(self) -> None:
-        """A short-circuit study needs no slack bus, so its absence is not an error."""
+    def test_validate_missing_slack(self) -> None:
+        """System without slack bus is detected."""
         system = System(buses=[Bus("B1", bus_type=1)])
-        assert system.validate() == []
+        assert system.validate() == ["No slack bus (bus_type=3) found"]
 
-    def test_validate_missing_slack_when_required(self) -> None:
-        """require_slack=True reports a system without a slack bus."""
+    def test_validate_missing_slack_can_be_allowed(self) -> None:
+        """A short-circuit study needs no slack bus, so it can turn the check off."""
         system = System(buses=[Bus("B1", bus_type=1)])
-        assert system.validate(require_slack=True) == ["No slack bus (bus_type=3) found"]
+        assert system.validate(require_slack=False) == []
 
-    def test_validate_require_slack_accepts_system_with_slack(self, ieee14_system: System) -> None:
-        """require_slack=True adds nothing when a slack bus exists."""
-        assert ieee14_system.validate(require_slack=True) == []
+    def test_validate_without_slack_check_still_finds_other_errors(self) -> None:
+        """require_slack=False turns off nothing else."""
+        system = System(buses=[Bus("B1", bus_type=1)], loads=[Load("L1", "B9", p_load=0.1)])
+        errors = system.validate(require_slack=False)
+        assert errors == ["Load L1: bus_id 'B9' not in system"]
 
     def test_validate_detailed_reports_structural_errors(self) -> None:
         """validate_detailed() includes what validate() finds, as errors."""
@@ -320,7 +322,7 @@ class TestSystemValidation:
             branches=[Branch("BR99", "B1", "B99", r_pu=0.01, x_pu=0.05)],  # dangling
             generators=[Generator("G88", bus_id="B88", p_gen=0.5)],  # dangling
         )
-        errors = system.validate(require_slack=True)
+        errors = system.validate()
         assert len(errors) == 3  # slack + branch to_bus + generator bus
 
 
