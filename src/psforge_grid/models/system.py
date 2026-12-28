@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     # here would close the cycle.
     from psforge_grid.io.parse_report import ParseReport
 
-CASE_TIME_PATTERN = re.compile(r"^\d{4}(-\d{2}(-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?)?)?$")
+CASE_TIME_PATTERN = re.compile(r"^\d{4}(-\d{2}(-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?)?)?\Z")
 """ISO-8601 with partial precision: "2026", "2026-08", "2026-08-20", "2026-08-20T15:00"."""
 
 

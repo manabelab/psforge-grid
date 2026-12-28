@@ -69,6 +69,9 @@ class TestBus:
         with pytest.raises(ValueError, match="Invalid Bus id"):
             Bus("母線1", bus_type=1)  # non-ASCII not allowed
 
+        with pytest.raises(ValueError, match="Invalid Bus id"):
+            Bus("B1\n", bus_type=1)  # looks like B1 but is a different key
+
     def test_bus_types(self):
         """Test all valid bus types."""
         bus_pq = Bus("B1", bus_type=1)  # PQ bus

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 
-ID_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
+ID_PATTERN = re.compile(r"^[A-Za-z0-9_]+\Z")
 """Allowed identifier syntax: ASCII letters, digits and underscore, non-empty."""
 
 
