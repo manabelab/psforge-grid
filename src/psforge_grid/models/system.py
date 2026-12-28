@@ -587,10 +587,10 @@ class System:
         """Run detailed validation checks on the system.
 
         Performs comprehensive validation including everything validate()
-        checks (as errors), slack bus existence, voltage magnitude ranges, PV bus generator presence, and branch
-        impedance sign checks. In strict mode, additional checks such as
-        isolated bus detection are enabled, and some warnings are elevated
-        to errors.
+        checks (as errors), slack bus existence, voltage magnitude ranges, PV
+        bus generator presence, and branch impedance sign checks. In strict
+        mode, additional checks such as isolated bus detection are enabled,
+        and some warnings are elevated to errors.
 
         This method extends validate() with power-system-specific heuristic
         checks useful for data quality assurance and pre-analysis screening.

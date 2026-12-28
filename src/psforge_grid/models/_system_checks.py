@@ -83,7 +83,9 @@ def reference_errors(system: System) -> list[str]:
 
 def detailed_issues(system: System, strict: bool) -> list[Issue]:
     """Run the checks of :meth:`System.validate_detailed`."""
-    issues = [_issue("error", message) for message in structural_errors(system, require_slack=False)]
+    issues = [
+        _issue("error", message) for message in structural_errors(system, require_slack=False)
+    ]
     issues += _slack_issues(system)
     if system.parse_report is not None:
         issues += [_issue("warning", message) for message in system.parse_report.warnings]
