@@ -645,6 +645,26 @@ class TestSystem:
         system = System(name="IEEE 9-Bus System")
         assert system.name == "IEEE 9-Bus System"
 
+    @pytest.mark.parametrize(
+        ("v", "normal", "strict"),
+        [
+            (0.75, "warning", "error"),
+            (0.85, "warning", "warning"),
+            (1.0, None, None),
+            (1.15, "warning", "warning"),
+            (1.25, "warning", "error"),
+        ],
+    )
+    def test_voltage_severity(self, v, normal, strict):
+        """Voltages far outside the usual band are errors in strict mode, on both sides."""
+        system = System(buses=[Bus("B1", bus_type=3, v_magnitude=v)])
+
+        def level(strict_mode):
+            issues = system.validate_detailed(strict=strict_mode)
+            return next((i["level"] for i in issues if "voltage" in i["message"]), None)
+
+        assert (level(False), level(True)) == (normal, strict)
+
 
 class TestSystemIdentity:
     """Test cases for the unified identity API (get_element, used_ids, assign_ids)."""

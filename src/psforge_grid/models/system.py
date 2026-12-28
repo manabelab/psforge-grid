@@ -13,17 +13,17 @@ Export Methods (write):
 
 from __future__ import annotations
 
-import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from psforge_grid.models import _system_checks, _system_text
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
 from psforge_grid.models.diagram import DiagramData
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
-from psforge_grid.models.identity import ID_PATTERN
 from psforge_grid.models.load import Load
 from psforge_grid.models.shunt import Shunt
 
@@ -32,8 +32,7 @@ if TYPE_CHECKING:
     # here would close the cycle.
     from psforge_grid.io.parse_report import ParseReport
 
-CASE_TIME_PATTERN = re.compile(r"^\d{4}(-\d{2}(-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?)?)?\Z")
-"""ISO-8601 with partial precision: "2026", "2026-08", "2026-08-20", "2026-08-20T15:00"."""
+    Element = Bus | Branch | Generator | Load | Shunt | GeneratorCost
 
 
 @dataclass(repr=False)
@@ -426,6 +425,13 @@ class System:
                 "Ids are unique across all element types; choose another id."
             )
 
+    def _check_bus_exists(self, bus_id: str) -> None:
+        """Reject a reference to a bus that is not in this system."""
+        if not any(bus.id == bus_id for bus in self.buses):
+            raise ValueError(
+                f"Bus {bus_id!r} not found in system. Add the bus first with add_bus()."
+            )
+
     def add_bus(self, bus: Bus) -> None:
         """Add a bus with validation.
 
@@ -492,10 +498,7 @@ class System:
             >>> system.add_generator(Generator("G9", bus_id="B2", p_gen=0.5))
         """
         self._check_new_id(generator.id)
-        if not any(b.id == generator.bus_id for b in self.buses):
-            raise ValueError(
-                f"Bus {generator.bus_id!r} not found in system. Add the bus first with add_bus()."
-            )
+        self._check_bus_exists(generator.bus_id)
         self.generators.append(generator)
 
     def add_shunt(self, shunt: Shunt) -> None:
@@ -515,10 +518,7 @@ class System:
             >>> system.add_shunt(Shunt("SH9", bus_id="B2", b_pu=0.05))
         """
         self._check_new_id(shunt.id)
-        if not any(b.id == shunt.bus_id for b in self.buses):
-            raise ValueError(
-                f"Bus {shunt.bus_id!r} not found in system. Add the bus first with add_bus()."
-            )
+        self._check_bus_exists(shunt.bus_id)
         self.shunts.append(shunt)
 
     def add_load(self, load: Load) -> None:
@@ -538,10 +538,7 @@ class System:
             >>> system.add_load(Load("LD9", bus_id="B2", p_load=0.3, q_load=0.1))
         """
         self._check_new_id(load.id)
-        if not any(b.id == load.bus_id for b in self.buses):
-            raise ValueError(
-                f"Bus {load.bus_id!r} not found in system. Add the bus first with add_bus()."
-            )
+        self._check_bus_exists(load.bus_id)
         self.loads.append(load)
 
     # =========================================================================
@@ -576,72 +573,7 @@ class System:
             ...     print("System is valid")
             System is valid
         """
-        errors: list[str] = []
-        bus_ids = {b.id for b in self.buses}
-
-        # Id syntax and system-wide duplicates (all element types combined)
-        all_elements: list[tuple[str, str]] = [
-            *(("Bus", b.id) for b in self.buses),
-            *(("Branch", br.id) for br in self.branches),
-            *(("Generator", g.id) for g in self.generators),
-            *(("Load", ld.id) for ld in self.loads),
-            *(("Shunt", s.id) for s in self.shunts),
-            *(("GeneratorCost", c.id) for c in self.generator_costs),
-        ]
-        seen: dict[str, str] = {}
-        for kind, id_ in all_elements:
-            if not ID_PATTERN.match(id_):
-                errors.append(f"{kind} id {id_!r} is invalid: ids must match [A-Za-z0-9_]+")
-            if id_ in seen:
-                errors.append(f"Duplicate id {id_!r}: used by {seen[id_]} and {kind}")
-            else:
-                seen[id_] = kind
-        if self.id is not None and not ID_PATTERN.match(self.id):
-            errors.append(f"System id {self.id!r} is invalid: ids must match [A-Za-z0-9_]+")
-
-        # Slack bus existence
-        slack_buses = [b for b in self.buses if b.bus_type == 3]
-        if not slack_buses:
-            errors.append("No slack bus (bus_type=3) found")
-
-        # Branch bus references
-        for br in self.branches:
-            if br.from_bus_id not in bus_ids:
-                errors.append(f"Branch {br.id}: from_bus_id {br.from_bus_id!r} not in system")
-            if br.to_bus_id not in bus_ids:
-                errors.append(f"Branch {br.id}: to_bus_id {br.to_bus_id!r} not in system")
-
-        # Generator bus references
-        for gen in self.generators:
-            if gen.bus_id not in bus_ids:
-                errors.append(f"Generator {gen.id}: bus_id {gen.bus_id!r} not in system")
-
-        # Load bus references
-        for load in self.loads:
-            if load.bus_id not in bus_ids:
-                errors.append(f"Load {load.id}: bus_id {load.bus_id!r} not in system")
-
-        # Shunt bus references
-        for shunt in self.shunts:
-            if shunt.bus_id not in bus_ids:
-                errors.append(f"Shunt {shunt.id}: bus_id {shunt.bus_id!r} not in system")
-
-        # GeneratorCost generator references
-        generator_ids = {g.id for g in self.generators}
-        for cost in self.generator_costs:
-            if cost.generator_id not in generator_ids:
-                errors.append(
-                    f"GeneratorCost {cost.id}: generator_id {cost.generator_id!r} not in system"
-                )
-
-        # case_time format
-        if self.case_time is not None and not CASE_TIME_PATTERN.match(self.case_time):
-            errors.append(
-                f"case_time {self.case_time!r} is not ISO-8601 "
-                "(expected e.g. '2026', '2026-08', '2026-08-20', '2026-08-20T15:00')"
-            )
-
-        return errors
+        return _system_checks.structural_errors(self)
 
     def validate_detailed(self, strict: bool = False) -> list[dict[str, str]]:
         """Run detailed validation checks on the system.
@@ -675,108 +607,7 @@ class System:
             ...     print("System is ready for analysis")
             System is ready for analysis
         """
-        issues: list[dict[str, str]] = []
-
-        # Check for slack bus
-        slack_buses = self.get_slack_buses()
-        if not slack_buses:
-            issues.append({"level": "error", "message": "No slack (swing) bus found in system"})
-        elif len(slack_buses) > 1:
-            issues.append(
-                {
-                    "level": "warning",
-                    "message": f"Multiple slack buses found: {[b.id for b in slack_buses]}",
-                }
-            )
-
-        # Check voltage magnitudes
-        for bus in self.buses:
-            if bus.v_magnitude < 0.8:
-                issues.append(
-                    {
-                        "level": "error" if strict else "warning",
-                        "message": f"Bus {bus.id}: Very low voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-            elif bus.v_magnitude < 0.9:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": f"Bus {bus.id}: Low voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-            elif bus.v_magnitude > 1.1:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": f"Bus {bus.id}: High voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-            elif bus.v_magnitude > 1.2:
-                issues.append(
-                    {
-                        "level": "error" if strict else "warning",
-                        "message": f"Bus {bus.id}: Very high voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-
-        # Check PV buses have generators
-        pv_buses = self.get_pv_buses()
-        for bus in pv_buses:
-            gens = self.get_bus_generators(bus.id)
-            if not gens:
-                issues.append(
-                    {
-                        "level": "error",
-                        "message": f"PV bus {bus.id} has no generator",
-                    }
-                )
-
-        # Check for negative impedance (typically an error)
-        for branch in self.branches:
-            if branch.x_pu < 0:
-                issues.append(
-                    {
-                        "level": "error",
-                        "message": f"Branch {branch.id}: Negative reactance X={branch.x_pu:.4f}",
-                    }
-                )
-            if branch.r_pu < 0:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": f"Branch {branch.id}: Negative resistance R={branch.r_pu:.4f}",
-                    }
-                )
-
-        # Strict mode additional checks
-        if strict:
-            # Check all buses are referenced
-            bus_ids = set(self.get_bus_ids())
-            referenced_buses: set[str] = set()
-
-            for branch in self.branches:
-                referenced_buses.add(branch.from_bus_id)
-                referenced_buses.add(branch.to_bus_id)
-            for gen in self.generators:
-                referenced_buses.add(gen.bus_id)
-            for load in self.loads:
-                referenced_buses.add(load.bus_id)
-
-            isolated = bus_ids - referenced_buses
-            for bus_id in isolated:
-                found_bus = self.get_bus(bus_id)
-                if found_bus and not found_bus.is_isolated:
-                    issues.append(
-                        {
-                            "level": "warning",
-                            "message": f"Bus {bus_id}: Not referenced by any branch, generator, or load",
-                        }
-                    )
-
-        issues.extend(self.check_data_completeness())
-
-        return issues
+        return _system_checks.detailed_issues(self, strict)
 
     def check_data_completeness(self) -> list[dict[str, str]]:
         """Report inputs that downstream analyses need but this system lacks.
@@ -804,40 +635,7 @@ class System:
             - assign_default_ratings(): opt-in defaults for missing ratings
             - assign_default_reactances(): opt-in defaults for missing reactances
         """
-        issues: list[dict[str, str]] = []
-
-        if self.branches:
-            missing = sum(1 for b in self.branches if b.rate_a is None)
-            if missing:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": (
-                            f"Branch ratings: rate_a missing on {missing}/{len(self.branches)} "
-                            "branches. Thermal loading cannot be assessed; loading status will "
-                            "be NOT_CLASSIFIED. Use assign_default_ratings() to apply "
-                            "documented defaults."
-                        ),
-                    }
-                )
-
-        in_service = [g for g in self.generators if g.is_in_service]
-        if in_service:
-            missing = sum(1 for g in in_service if g.get_fault_reactance() is None)
-            if missing:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": (
-                            f"Machine reactances: sub-transient reactance missing on "
-                            f"{missing}/{len(in_service)} in-service generators. A fault study "
-                            "treats these machines as absent, which UNDERSTATES fault current. "
-                            "Use assign_default_reactances() to apply documented defaults."
-                        ),
-                    }
-                )
-
-        return issues
+        return _system_checks.completeness_issues(self)
 
     # =========================================================================
     # Opt-in defaults for missing data
@@ -1169,6 +967,22 @@ class System:
         """
         return [bus.id for bus in self.buses]
 
+    def elements(self) -> Iterator[Element]:
+        """Iterate over every element of every type.
+
+        Order: buses, branches, generators, loads, shunts, generator costs.
+
+        Example:
+            >>> [element.id for element in system.elements()]
+            ['B1', 'B2', 'BR1', 'G1', 'LD1']
+        """
+        yield from self.buses
+        yield from self.branches
+        yield from self.generators
+        yield from self.loads
+        yield from self.shunts
+        yield from self.generator_costs
+
     def used_ids(self) -> set[str]:
         """Get every element id used in this system, all element types combined.
 
@@ -1190,21 +1004,9 @@ class System:
             >>> sorted(system.used_ids())
             ['B1', 'G1']
         """
-        ids: set[str] = set()
-        for group in (
-            self.buses,
-            self.branches,
-            self.generators,
-            self.loads,
-            self.shunts,
-            self.generator_costs,
-        ):
-            ids.update(e.id for e in group)
-        return ids
+        return {element.id for element in self.elements()}
 
-    def get_element(
-        self, element_id: str
-    ) -> Bus | Branch | Generator | Load | Shunt | GeneratorCost | None:
+    def get_element(self, element_id: str) -> Element | None:
         """Get any element by its id, searching across all element types.
 
         Because ids are unique system-wide, an id alone identifies the
@@ -1227,18 +1029,7 @@ class System:
             >>> system.get_element("X99") is None
             True
         """
-        for group in (
-            self.buses,
-            self.branches,
-            self.generators,
-            self.loads,
-            self.shunts,
-            self.generator_costs,
-        ):
-            for element in group:
-                if element.id == element_id:
-                    return element
-        return None
+        return next((e for e in self.elements() if e.id == element_id), None)
 
     def assign_ids(self) -> dict[str, str]:
         """Regenerate every element id using the standard deterministic rules.
@@ -1644,36 +1435,7 @@ class System:
               Total Generation: 1.00 pu P, 0.00 pu Q
               Total Load: 0.80 pu P, 0.20 pu Q
         """
-        name_str = self.name if self.name else "Unnamed System"
-        p_gen, q_gen = self.total_generation()
-        p_load, q_load = self.total_load()
-
-        lines = [
-            f"Power System: {name_str}",
-            f"  Base MVA: {self.base_mva:.1f}",
-        ]
-
-        if self.case_time:
-            lines.append(f"  Case time: {self.case_time}")
-
-        lines += [
-            f"  Components: {self.num_buses} buses, {self.num_branches} branches, "
-            f"{self.num_generators} generators, {self.num_loads} loads, "
-            f"{self.num_shunts} shunts",
-            f"  Total Generation: {p_gen:.2f} pu P, {q_gen:.2f} pu Q",
-            f"  Total Load: {p_load:.2f} pu P, {q_load:.2f} pu Q",
-        ]
-
-        if self.generator_costs:
-            lines.append(f"  Generator Costs: {self.num_generator_costs} cost functions")
-
-        if self.description:
-            lines.append(f"  Note: {self.description}")
-
-        for note in self.assumptions:
-            lines.append(f"  ASSUMPTION: {note}")
-
-        return "\n".join(lines)
+        return _system_text.describe(self)
 
     def to_llm_context(
         self,
@@ -1702,80 +1464,9 @@ class System:
             True
             >>> response = llm.ask(f"Analyze this system: {context}")  # doctest: +SKIP
         """
-        p_gen, q_gen = self.total_generation()
-        p_load, q_load = self.total_load()
-
-        if format == "markdown":
-            lines = [
-                f"## Power System: {self.name or 'Unnamed'}",
-                "",
-                "| Property | Value |",
-                "|----------|-------|",
-                f"| Base MVA | {self.base_mva:.1f} |",
-                f"| Buses | {self.num_buses} |",
-                f"| Branches | {self.num_branches} |",
-                f"| Generators | {self.num_generators} |",
-                f"| Loads | {self.num_loads} |",
-                f"| Total Gen (P) | {p_gen * self.base_mva:.1f} MW |",
-                f"| Total Load (P) | {p_load * self.base_mva:.1f} MW |",
-            ]
-        else:
-            lines = [
-                f"Power System: {self.name or 'Unnamed'}",
-                f"Base MVA: {self.base_mva:.1f}",
-                f"Buses: {self.num_buses}, Branches: {self.num_branches}",
-                f"Generators: {self.num_generators}, Loads: {self.num_loads}",
-                f"Total Gen: {p_gen * self.base_mva:.1f} MW, Load: {p_load * self.base_mva:.1f} MW",
-            ]
-
-        if self.description:
-            lines.append("")
-            lines.append(f"Description: {self.description}")
-
-        if include_components:
-            lines.append("")
-            lines.append("### Bus Types:")
-            slack = [b for b in self.buses if b.is_slack]
-            pv = [b for b in self.buses if b.is_pv]
-            pq = [b for b in self.buses if b.is_pq]
-            lines.append(f"- Slack: {len(slack)} ({', '.join(b.id for b in slack)})")
-            lines.append(f"- PV: {len(pv)}")
-            lines.append(f"- PQ: {len(pq)}")
-
-        # Anything reading this context to interpret results has to be told when
-        # the inputs were invented, otherwise it will report assumed numbers as
-        # measured ones.
-        if self.assumptions:
-            lines.append("")
-            lines.append("### Data Assumptions:")
-            lines.append("Some inputs were not in the source data and were assigned defaults.")
-            lines.append("Results that depend on them are only as good as these assumptions.")
-            for note in self.assumptions:
-                lines.append(f"- {note}")
-
-        missing = self.check_data_completeness()
-        if missing:
-            lines.append("")
-            lines.append("### Missing Data:")
-            for issue in missing:
-                lines.append(f"- {issue['message']}")
-
-        # Records the parser could not read. Without this the model below looks
-        # complete, and whatever reads it next analyses a grid that is missing
-        # pieces without knowing it.
-        if self.parse_report is not None and self.parse_report.skipped:
-            lines.append("")
-            lines.append("### Records Not Read:")
-            lines.append(
-                f"{self.parse_report.skipped_count} record(s) in the source file could not be "
-                "read and are absent from this model."
-            )
-            for record in self.parse_report.skipped[:10]:
-                lines.append(f"- {record.to_description()}")
-            if self.parse_report.skipped_count > 10:
-                lines.append(f"- ... and {self.parse_report.skipped_count - 10} more")
-
-        return "\n".join(lines)
+        return _system_text.llm_context(
+            self, include_components=include_components, markdown=format == "markdown"
+        )
 
     def get_all_descriptions(self) -> str:
         """Get descriptions of all components with custom notes.
@@ -1794,34 +1485,4 @@ class System:
             >>> print(system.get_all_descriptions())
             Bus B1 (Main): Utility interconnection
         """
-        lines = []
-
-        if self.description:
-            lines.append(f"System: {self.description}")
-
-        for bus in self.buses:
-            if bus.description:
-                name = bus.name or f"Bus {bus.id}"
-                lines.append(f"Bus {bus.id} ({name}): {bus.description}")
-
-        for branch in self.branches:
-            if branch.description:
-                name = branch.name or f"{branch.from_bus_id}-{branch.to_bus_id}"
-                lines.append(f"Branch {branch.id} ({name}): {branch.description}")
-
-        for gen in self.generators:
-            if gen.description:
-                name = gen.name or f"at Bus {gen.bus_id}"
-                lines.append(f"Generator {gen.id} ({name}): {gen.description}")
-
-        for load in self.loads:
-            if load.description:
-                name = load.name or f"at Bus {load.bus_id}"
-                lines.append(f"Load {load.id} ({name}): {load.description}")
-
-        for shunt in self.shunts:
-            if shunt.description:
-                name = shunt.name or f"at Bus {shunt.bus_id}"
-                lines.append(f"Shunt {shunt.id} ({name}): {shunt.description}")
-
-        return "\n".join(lines) if lines else "No descriptions available."
+        return _system_text.described_elements(self)
