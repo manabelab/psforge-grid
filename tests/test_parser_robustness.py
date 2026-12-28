@@ -18,6 +18,7 @@ from psforge_grid.io.errors import (
     FileFormatError,
     MalformedRecordError,
     ParseError,
+    ParseWarning,
     UnsupportedVersionError,
 )
 from psforge_grid.io.parse_report import ParseReport, SkippedRecord
@@ -437,3 +438,82 @@ class TestThirdPartyRawIsReadable:
         p_gen = sum(gen.p_gen for gen in system.generators) * system.base_mva
         assert p_load == pytest.approx(6150.5, rel=1e-4)
         assert p_gen > p_load
+
+
+class TestUnsupportedRawContentWarns:
+    """Data that is read past must be named, because the result looks plausible."""
+
+    @staticmethod
+    def _ieee14() -> tuple[list[str], int]:
+        """Lines of ieee14.raw, and the index of its first transformer record."""
+        lines = (FIXTURES / "ieee14.raw").read_text().splitlines()
+        return lines, next(i for i, x in enumerate(lines) if "BEGIN TRANSFORMER" in x) + 1
+
+    @staticmethod
+    def _set(lines: list[str], index: int, field: int, value: str) -> None:
+        fields = lines[index].split(",")
+        fields[field] = value
+        lines[index] = ",".join(fields)
+
+    @staticmethod
+    def _read(tmp_path: Path, lines: list[str]) -> tuple[System, str]:
+        """Read ``lines``, expecting exactly one warning, and return its text."""
+        path = _write(tmp_path, "t.raw", "\n".join(lines) + "\n")
+        with pytest.warns(ParseWarning) as caught:
+            system = System.from_raw(path)
+        assert system.parse_report is not None
+        (message,) = system.parse_report.warnings
+        assert [str(w.message) for w in caught] == [f"t.raw: {message}"]
+        return system, message
+
+    @pytest.mark.parametrize(("field", "code"), [(4, "CW"), (5, "CZ")])
+    def test_unit_codes(self, tmp_path: Path, field: int, code: str) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, field, "2")
+        self._set(lines, first + 4, field, "2")
+        system, message = self._read(tmp_path, lines)
+        assert f"2 transformer(s), first at line {first + 1}, have {code} other than 1" in message
+        assert len(system.branches) == 20
+
+    def test_magnetizing_code_matters_only_with_magnetizing_data(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, 6, "2")
+        system = System.from_raw(_write(tmp_path, "zero.raw", "\n".join(lines) + "\n"))
+        assert system.parse_report is not None
+        assert system.parse_report.is_clean
+        self._set(lines, first, 7, "1000.0")
+        assert "CM other than 1" in self._read(tmp_path, lines)[1]
+
+    def test_three_winding_transformer(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, 2, "8")
+        lines.insert(first + 4, " 1.0,0.0,0.0")
+        system, message = self._read(tmp_path, lines)
+        assert "1 transformer(s)" in message
+        assert "third winding is absent" in message
+        assert len(system.branches) == 20
+
+    def test_switched_shunts_in_a_real_file(self) -> None:
+        with pytest.warns(ParseWarning, match="SWITCHED SHUNT DATA: not supported; 153 line"):
+            system = System.from_raw(FIXTURES / "ACTIVSg2000.raw")
+        assert len(system.shunts) == 4
+
+    def test_switching_devices_are_not_read_as_transformers(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        lines[first - 1 : first] = [
+            "0 / END OF BRANCH DATA, BEGIN SYSTEM SWITCHING DEVICE DATA",
+            " 1,2,'1',0.0001,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,2,''",
+            "0 / END OF SYSTEM SWITCHING DEVICE DATA, BEGIN TRANSFORMER DATA",
+        ]
+        system, message = self._read(tmp_path, lines)
+        assert message.startswith("SYSTEM SWITCHING DEVICE DATA: not supported; 1 line(s)")
+        assert system.parse_report is not None
+        assert system.parse_report.skipped == ()
+        assert len(system.branches) == 20
+
+    def test_warning_reaches_validation_and_llm_context(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, 5, "2")
+        system, message = self._read(tmp_path, lines)
+        assert {"level": "warning", "message": message} in system.validate_detailed()
+        assert f"### Source File Warnings:\n- {message}" in system.to_llm_context()

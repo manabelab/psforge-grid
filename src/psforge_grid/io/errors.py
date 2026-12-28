@@ -83,3 +83,14 @@ class MalformedRecordError(ParseError):
     the record is skipped and recorded in
     :class:`~psforge_grid.io.parse_report.ParseReport` instead.
     """
+
+
+class ParseWarning(UserWarning):
+    """The file was read, but part of it was ignored or not interpreted.
+
+    Issued for each entry of :attr:`ParseReport.warnings
+    <psforge_grid.io.parse_report.ParseReport.warnings>` by the PSS/E RAW parser.
+    To refuse such files instead::
+
+        warnings.simplefilter("error", ParseWarning)
+    """

@@ -114,7 +114,7 @@ class TestLargeCaseParsing:
         assert len(activsg2000_system.generators) - len(in_service) == 112
 
     def test_nothing_is_skipped(self, activsg2000_system: System) -> None:
-        """All 7104 records read at this scale, with nothing dropped or warned about.
+        """All 7104 records read at this scale, with nothing skipped.
 
         The parser skips records it cannot read rather than inventing values for
         them, so on a file this size a silent regression would show up here as a
@@ -122,7 +122,10 @@ class TestLargeCaseParsing:
         """
         report = activsg2000_system.parse_report
         assert report is not None
-        assert report.is_clean, report.to_description()
+        assert report.skipped == (), report.to_description()
+        # The file has switched shunts, which are not supported yet.
+        (warning,) = report.warnings
+        assert warning.startswith("SWITCHED SHUNT DATA: not supported; 153 line(s)")
         assert report.records_read == 7104
 
     def test_shunt_buses(self, activsg2000_system: System) -> None:
