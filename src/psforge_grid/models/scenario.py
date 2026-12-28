@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -256,13 +256,17 @@ class ScenarioSet:
 
         Raises:
             ValueError: If a modification has an invalid target or field,
-                or if no elements match the criteria.
+                if no elements match the criteria, or if a new value is not one
+                the element accepts. The message names the scenario.
         """
         result: dict[str, System] = {"base": copy.deepcopy(self.base)}
 
         for scenario_def in self.scenarios:
             modified = copy.deepcopy(self.base)
-            _apply_modifications(modified, scenario_def.modifications)
+            try:
+                _apply_modifications(modified, scenario_def.modifications)
+            except ValueError as exc:
+                raise ValueError(f"Scenario '{scenario_def.name}': {exc}") from exc
             result[scenario_def.name] = modified
 
         return result
@@ -292,7 +296,8 @@ class ScenarioSet:
         """Load a ScenarioSet from a psforge-grid scenario JSON file.
 
         Reads the scenario file, loads the referenced base case, and
-        constructs a fully populated ScenarioSet.
+        constructs a fully populated ScenarioSet. The base case may be in any
+        format ``System.from_file()`` reads, e.g. ``"base_case": "ieee14.raw"``.
 
         Args:
             filepath: Path to the scenario .psfg.json file.
@@ -336,9 +341,11 @@ class ScenarioSet:
             )
 
         # Load base case
-        from psforge_grid.io.json_parser import parse_json
-
-        base_system = parse_json(base_case_path)
+        if base_case_path.suffix.lower() == ".json":
+            # No format claims a plain ".json", but a base case may be named so.
+            base_system = System.from_json(base_case_path)
+        else:
+            base_system = System.from_file(base_case_path)
 
         # Parse scenario definitions
         scenario_defs = [ScenarioDefinition.from_dict(s) for s in data.get("scenarios", [])]
@@ -428,12 +435,17 @@ def _apply_modifications(
 ) -> None:
     """Apply a list of Modification objects to a System in-place.
 
+    Each matched element is rebuilt rather than assigned to, so the checks its
+    class makes on construction (status, tap ratio, bus type, id) hold for a
+    scenario as they do for a file.
+
     Args:
         system: System to modify (mutated in place).
         modifications: List of Modification objects to apply.
 
     Raises:
-        ValueError: If target is invalid or no elements match.
+        ValueError: If target is invalid, no elements match, or a new value is
+            not one the element accepts.
     """
     target_map: dict[str, list[Any]] = {
         "buses": system.buses,
@@ -447,17 +459,22 @@ def _apply_modifications(
         elements = target_map[mod.target]
         matched = False
 
-        for element in elements:
+        for index, element in enumerate(elements):
             if _match_element(element, mod.match):
                 matched = True
                 valid_fields = {f.name for f in fields(element)}
-                for key, value in mod.set_values.items():
+                for key in mod.set_values:
                     if key not in valid_fields:
                         raise ValueError(
                             f"Invalid field '{key}' for {mod.target}. "
                             f"Valid fields: {sorted(valid_fields)}"
                         )
-                    setattr(element, key, value)
+                try:
+                    elements[index] = replace(element, **mod.set_values)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Cannot apply {mod.set_values} to {mod.target} {element.id}: {exc}"
+                    ) from exc
 
         if not matched and mod.match:
             raise ValueError(f"No {mod.target} matched criteria: {mod.match}")

@@ -33,9 +33,11 @@ class IParser(ABC):
         - :class:`~psforge_grid.io.raw_parser.RawParser`:
           PSS/E RAW format (v33/v34)
         - :class:`~psforge_grid.io.matpower_parser.MatpowerParser`:
-          MATPOWER format [future]
-        - :class:`~psforge_grid.io.cim_parser.CimParser`:
-          CIM/XML format [future]
+          MATPOWER format (.m)
+        - :class:`~psforge_grid.io.dss_parser.DSSParser`:
+          OpenDSS script format (.dss)
+        - :class:`~psforge_grid.io.json_parser.JsonParser`:
+          psforge-grid JSON format (.psfg.json)
 
     See Also:
         - RawParser: io/raw_parser.py
@@ -48,7 +50,7 @@ class IParser(ABC):
     """
 
     @abstractmethod
-    def parse(self, filepath: str | Path) -> System:
+    def parse(self, filepath: str | Path, *, strict: bool = False) -> System:
         """Parse a power system data file.
 
         Reads a power system file and constructs a complete
@@ -58,6 +60,9 @@ class IParser(ABC):
             filepath: Path to the data file.
                 The file must exist and be in the format supported by
                 the specific parser implementation.
+            strict: Raise instead of skipping when any record cannot be read.
+                A parser written before this argument existed still works:
+                ``System.from_file()`` passes it only when it is set.
 
         Returns:
             System object containing:

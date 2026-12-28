@@ -58,8 +58,9 @@ import math
 import re
 from pathlib import Path
 
+from psforge_grid.io._finish_load import finish_load
 from psforge_grid.io._id_pool import IdPool
-from psforge_grid.io.errors import FileFormatError, MalformedRecordError
+from psforge_grid.io.errors import FileFormatError
 from psforge_grid.io.parse_report import ParseReportBuilder
 from psforge_grid.io.protocols import IParser
 from psforge_grid.models.branch import Branch
@@ -216,8 +217,6 @@ def _parse_matpower_impl(filepath: str | Path, *, strict: bool = False) -> Syste
         generator_costs = _parse_gencost_section(sections["gencost"], gen_row_ids, builder, ids)
 
     builder.record_read(len(buses) + len(generators) + len(branches) + len(generator_costs))
-    report = builder.build()
-
     system = System(
         buses=buses,
         branches=branches,
@@ -227,25 +226,17 @@ def _parse_matpower_impl(filepath: str | Path, *, strict: bool = False) -> Syste
         generator_costs=generator_costs,
         base_mva=base_mva,
         name=case_name or filepath.name,
-        parse_report=report,
     )
 
     if not buses:
+        report = builder.build()
         raise FileFormatError(
             f"no bus rows could be read; the file does not look like a MATPOWER case "
             f"({report.records_read} rows read, {report.skipped_count} skipped)",
             filepath=str(filepath),
         )
 
-    if strict and report.skipped:
-        first = report.skipped[0]
-        raise MalformedRecordError(
-            f"{report.skipped_count} row(s) could not be read; first: {first.reason}",
-            filepath=str(filepath),
-            line_no=first.line_no,
-        )
-
-    return system
+    return finish_load(system, builder, filepath, strict=strict, noun="row")
 
 
 def _extract_base_mva(content: str) -> float:

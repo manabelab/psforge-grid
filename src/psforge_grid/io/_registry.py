@@ -101,11 +101,12 @@ class _FormatRegistry:
         for extension in extensions:
             self._extensions[extension.strip().lstrip(".").lower()] = key
 
-    def create(self, name: str) -> Any:
+    def create(self, name: str, **options: Any) -> Any:
         """Instantiate the implementation registered under ``name``.
 
         Args:
             name: Format name. Case-insensitive.
+            **options: Passed to the constructor of the registered class.
 
         Returns:
             A new instance of the registered class.
@@ -118,7 +119,7 @@ class _FormatRegistry:
         target = self._targets.get(key)
         if target is None:
             raise ValueError(f"Unknown format: '{name}'. Available formats: {self.names()}")
-        return self._resolve(target)()
+        return self._resolve(target)(**options)
 
     def name_for_extension(self, extension: str) -> str:
         """Return the format name that claims ``extension``.

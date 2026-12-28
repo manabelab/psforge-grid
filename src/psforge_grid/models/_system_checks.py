@@ -30,7 +30,7 @@ def structural_errors(system: System) -> list[str]:
     errors = _id_errors(system)
     if not system.get_slack_buses():
         errors.append("No slack bus (bus_type=3) found")
-    errors += _reference_errors(system)
+    errors += reference_errors(system)
     if system.case_time is not None and not CASE_TIME_PATTERN.match(system.case_time):
         errors.append(
             f"case_time {system.case_time!r} is not ISO-8601 "
@@ -57,7 +57,7 @@ def _id_errors(system: System) -> list[str]:
     return errors
 
 
-def _reference_errors(system: System) -> list[str]:
+def reference_errors(system: System) -> list[str]:
     """Check that every reference names an element of this system."""
     bus_ids = {bus.id for bus in system.buses}
     generator_ids = {gen.id for gen in system.generators}
