@@ -28,7 +28,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from psforge_grid.io.errors import FileFormatError, MalformedRecordError
+from psforge_grid.io._finish_load import finish_load
+from psforge_grid.io.errors import FileFormatError
 from psforge_grid.io.json_writer import FORMAT_NAME
 from psforge_grid.io.parse_report import ParseReportBuilder
 from psforge_grid.io.protocols import IParser
@@ -136,8 +137,6 @@ def _parse_json_impl(filepath: str | Path, *, strict: bool = False) -> System:
     diagram_schematic = _parse_diagram_dict(data.get("diagram_schematic"))
     diagram_geographic = _parse_diagram_dict(data.get("diagram_geographic"))
 
-    report = builder.build()
-
     system = System(
         buses=buses,
         branches=branches,
@@ -155,18 +154,9 @@ def _parse_json_impl(filepath: str | Path, *, strict: bool = False) -> System:
         description=sys_data.get("description"),
         diagram_schematic=diagram_schematic,
         diagram_geographic=diagram_geographic,
-        parse_report=report,
     )
 
-    if strict and report.skipped:
-        first = report.skipped[0]
-        raise MalformedRecordError(
-            f"{report.skipped_count} element(s) could not be read; "
-            f"first: {first.section}: {first.reason}",
-            filepath=str(path),
-        )
-
-    return system
+    return finish_load(system, builder, path, strict=strict, noun="element")
 
 
 def _migrate_v1(data: dict[str, Any]) -> dict[str, Any]:

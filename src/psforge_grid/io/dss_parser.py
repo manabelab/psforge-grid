@@ -32,12 +32,15 @@ from __future__ import annotations
 
 import math
 import os
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import opendssdirect as dss
 
+from psforge_grid.io._finish_load import finish_load
 from psforge_grid.io.errors import FileFormatError
+from psforge_grid.io.parse_report import ParseReportBuilder
 from psforge_grid.io.protocols import IParser
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
@@ -55,6 +58,40 @@ def _assign_order(elements: Sequence[Bus | Branch | Generator | Load | Shunt]) -
     """Assign sort order 1.0, 2.0, ... in appearance order (one element type)."""
     for seq, element in enumerate(elements, start=1):
         element.order = float(seq)
+
+
+#: Why an element is skipped when OpenDSS does not list the bus it names.
+_NO_BUS = "it is connected to a bus that OpenDSS does not list"
+
+#: Element classes that supply, draw or carry power but have no counterpart in
+#: this parser. Meters, controls and libraries (LineCode, LoadShape, ...) are
+#: left out: ignoring those does not change the network.
+_UNREAD_CLASSES = {
+    "autotrans": "AutoTrans",
+    "fault": "Fault",
+    "generic5": "Generic5",
+    "gicline": "GICLine",
+    "gictransformer": "GICTransformer",
+    "indmach012": "IndMach012",
+    "isource": "Isource",
+    "pvsystem": "PVSystem",
+    "storage": "Storage",
+    "upfc": "UPFC",
+    "vccs": "VCCS",
+    "windgen": "WindGen",
+}
+
+
+def _warn_unread_elements(builder: ParseReportBuilder) -> None:
+    """Note the power elements of the compiled circuit that are not read."""
+    counts = Counter(name.partition(".")[0].lower() for name in dss.Circuit.AllElementNames())
+    for key, label in _UNREAD_CLASSES.items():
+        if counts[key]:
+            builder.warn(f"{label}: {counts[key]} element(s) are not read and are missing")
+    if counts["vsource"] > 1:
+        builder.warn(
+            f"Vsource: only the first of {counts['vsource']} is read (as the swing generator)"
+        )
 
 
 class DSSParser(IParser):
@@ -79,7 +116,7 @@ class DSSParser(IParser):
         """Human-readable format name."""
         return "OpenDSS Script"
 
-    def parse(self, filepath: str | Path) -> System:
+    def parse(self, filepath: str | Path, *, strict: bool = False) -> System:
         """Parse an OpenDSS .dss file into a System object.
 
         Handles two OpenDSS-specific issues:
@@ -92,13 +129,17 @@ class DSSParser(IParser):
 
         Args:
             filepath: Path to the .dss file
+            strict: Raise instead of skipping when any element cannot be read.
 
         Returns:
-            System object containing parsed power system data
+            System object containing parsed power system data. What was skipped
+            or ignored is in ``parse_report``; OpenDSS gives no line numbers,
+            so elements are identified by name, e.g. ``Line.l1``.
 
         Raises:
             FileNotFoundError: If the file does not exist
             FileFormatError: If OpenDSS cannot compile the file
+            MalformedRecordError: If ``strict`` is set and an element was skipped
 
         Note:
             The caller's working directory is preserved; OpenDSS's ``Compile``
@@ -129,6 +170,8 @@ class DSSParser(IParser):
         finally:
             os.chdir(cwd_before)
 
+        builder = ParseReportBuilder(format="dss")
+
         # Extract system info
         sys_name = dss.Circuit.Name()
         base_freq = dss.Solution.Frequency()
@@ -144,18 +187,20 @@ class DSSParser(IParser):
         bus_kv = {bus.id: bus.base_kv for bus in all_buses}
 
         # Extract elements
-        branches = self._extract_lines(bus_name_to_id, bus_kv, base_mva)
-        xfmr_branches = self._extract_transformers(bus_name_to_id, base_mva)
+        branches = self._extract_lines(bus_name_to_id, bus_kv, base_mva, builder)
+        xfmr_branches = self._extract_transformers(bus_name_to_id, base_mva, builder)
         branches.extend(xfmr_branches)
 
-        generators = self._extract_generators(bus_name_to_id, base_mva)
-        loads = self._extract_loads(bus_name_to_id, base_mva)
-        shunts = self._extract_shunts(bus_name_to_id, base_mva)
+        generators = self._extract_generators(bus_name_to_id, base_mva, builder)
+        loads = self._extract_loads(bus_name_to_id, base_mva, builder)
+        shunts = self._extract_shunts(bus_name_to_id, base_mva, builder)
 
         # Issue 2: Extract Circuit source (Vsource) as swing generator
-        swing_gen, swing_bus_id = self._extract_vsource_generator(bus_name_to_id, base_mva)
+        swing_gen, swing_bus_id = self._extract_vsource_generator(bus_name_to_id, base_mva, builder)
         if swing_gen is not None:
             generators.insert(0, swing_gen)
+
+        _warn_unread_elements(builder)
 
         # Issue 1: Filter internal buses (keep only those referenced by elements)
         referenced_ids: set[str] = set()
@@ -217,7 +262,8 @@ class DSSParser(IParser):
         _assign_order(loads)
         _assign_order(shunts)
 
-        return System(
+        builder.record_read(len(buses) + len(branches) + len(generators) + len(loads) + len(shunts))
+        system = System(
             buses=buses,
             branches=branches,
             generators=generators,
@@ -227,6 +273,7 @@ class DSSParser(IParser):
             frequency_hz=base_freq,
             name=sys_name,
         )
+        return finish_load(system, builder, filepath, strict=strict, noun="element")
 
     def _extract_buses(self) -> list[Bus]:
         """Extract bus data from the compiled OpenDSS circuit.
@@ -287,6 +334,7 @@ class DSSParser(IParser):
         bus_name_to_id: dict[str, str],
         bus_kv: dict[str, float],
         base_mva: float,
+        builder: ParseReportBuilder,
     ) -> list[Branch]:
         """Extract Line elements as Branch objects (provisional ids)."""
         branches: list[Branch] = []
@@ -338,6 +386,8 @@ class DSSParser(IParser):
                         name=name,
                     )
                 )
+            else:
+                builder.skip(0, f"Line.{name}", _NO_BUS)
 
             flag = dss.Lines.Next()
 
@@ -347,6 +397,7 @@ class DSSParser(IParser):
         self,
         bus_name_to_id: dict[str, str],
         base_mva: float,
+        builder: ParseReportBuilder,
     ) -> list[Branch]:
         """Extract Transformer elements as Branch objects (provisional ids)."""
         branches: list[Branch] = []
@@ -423,13 +474,23 @@ class DSSParser(IParser):
                             name=name,
                         )
                     )
+                else:
+                    builder.skip(0, f"Transformer.{name}", _NO_BUS)
+            else:
+                builder.skip(0, f"Transformer.{name}", "it has fewer than 2 windings")
+
+            if num_windings > 2:
+                builder.warn(
+                    f"Transformer.{name} has {num_windings} windings; only the first two "
+                    "are read, and what the others connect is missing"
+                )
 
             flag = dss.Transformers.Next()
 
         return branches
 
     def _extract_generators(
-        self, bus_name_to_id: dict[str, str], base_mva: float
+        self, bus_name_to_id: dict[str, str], base_mva: float, builder: ParseReportBuilder
     ) -> list[Generator]:
         """Extract Generator elements (provisional ids)."""
         generators: list[Generator] = []
@@ -465,12 +526,16 @@ class DSSParser(IParser):
                         name=name,
                     )
                 )
+            else:
+                builder.skip(0, f"Generator.{name}", _NO_BUS)
 
             flag = dss.Generators.Next()
 
         return generators
 
-    def _extract_loads(self, bus_name_to_id: dict[str, str], base_mva: float) -> list[Load]:
+    def _extract_loads(
+        self, bus_name_to_id: dict[str, str], base_mva: float, builder: ParseReportBuilder
+    ) -> list[Load]:
         """Extract Load elements (provisional ids)."""
         loads: list[Load] = []
 
@@ -504,12 +569,16 @@ class DSSParser(IParser):
                         name=name,
                     )
                 )
+            else:
+                builder.skip(0, f"Load.{name}", _NO_BUS)
 
             flag = dss.Loads.Next()
 
         return loads
 
-    def _extract_shunts(self, bus_name_to_id: dict[str, str], base_mva: float) -> list[Shunt]:
+    def _extract_shunts(
+        self, bus_name_to_id: dict[str, str], base_mva: float, builder: ParseReportBuilder
+    ) -> list[Shunt]:
         """Extract Capacitor and Reactor elements as Shunt objects (provisional ids)."""
         shunts: list[Shunt] = []
 
@@ -541,6 +610,8 @@ class DSSParser(IParser):
                         name=name,
                     )
                 )
+            else:
+                builder.skip(0, f"Capacitor.{name}", _NO_BUS)
 
             flag = dss.Capacitors.Next()
 
@@ -570,13 +641,15 @@ class DSSParser(IParser):
                         name=name,
                     )
                 )
+            else:
+                builder.skip(0, f"Reactor.{name}", _NO_BUS)
 
             flag = dss.Reactors.Next()
 
         return shunts
 
     def _extract_vsource_generator(
-        self, bus_name_to_id: dict[str, str], base_mva: float
+        self, bus_name_to_id: dict[str, str], base_mva: float, builder: ParseReportBuilder
     ) -> tuple[Generator | None, str | None]:
         """Extract the Circuit source (Vsource) as a swing Generator.
 
@@ -597,6 +670,7 @@ class DSSParser(IParser):
         bus_id = self._get_bus_id(bus1, bus_name_to_id)
 
         if bus_id is None:
+            builder.skip(0, f"Vsource.{name}", _NO_BUS)
             return None, None
 
         v_pu = dss.Vsources.PU()
@@ -626,13 +700,14 @@ class DSSParser(IParser):
         return gen, bus_id
 
 
-def parse_dss(filepath: str | Path) -> System:
+def parse_dss(filepath: str | Path, *, strict: bool = False) -> System:
     """Parse an OpenDSS .dss file into a System object.
 
     Convenience function that creates a DSSParser and parses.
 
     Args:
         filepath: Path to the .dss file
+        strict: Raise instead of skipping when any element cannot be read.
 
     Returns:
         System object containing parsed power system data
@@ -641,4 +716,4 @@ def parse_dss(filepath: str | Path) -> System:
         >>> from psforge_grid.io.dss_parser import parse_dss
         >>> system = parse_dss("network.dss")  # doctest: +SKIP
     """
-    return DSSParser().parse(filepath)
+    return DSSParser().parse(filepath, strict=strict)

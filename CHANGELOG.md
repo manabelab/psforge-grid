@@ -67,8 +67,27 @@ rewired — and `order` carries the same file position as a float.
 - Docstring examples run in CI (`pytest --doctest-modules src/`, #15) with a
   root `conftest.py` injecting a small `system` into the doctest namespace.
 
+- References to elements that were not read (a branch whose bus is missing, for
+  example) are reported when a file is loaded, in `parse_report.warnings` and as
+  a `ParseWarning`. The elements are kept as the file states them.
+- `System.from_file()` and `System.from_dss()` take `strict=True`. A plugin
+  parser without the argument still works; asking it for `strict=True` raises.
+- OpenDSS: `System.parse_report` is filled. It lists elements that were skipped,
+  and warns about windings beyond the second, additional Vsources, and power
+  elements that are not read (PVSystem, Storage, and others).
+- The base case of a scenario file can be in any format `System.from_file()`
+  reads. Only psforge-grid JSON was accepted before.
+
 ### Changed
 
+- `ScenarioSet.resolve()` rejects values the element itself would reject, such
+  as `status=7` or `tap_ratio=0`, and names the scenario. They were applied
+  without a check, and `System.validate()` did not notice them either.
+- `ParseWarning` is issued for every built-in format, not only PSS/E RAW, and
+  points at the calling line.
+- `System.from_raw()`, `to_raw()` and the other per-format methods go through
+  `ParserFactory` / `WriterFactory`, as `from_file()` and `to_file()` do. A parser
+  registered in place of a built-in is therefore used by both.
 - Format selection reads from one registry instead of an `if/elif` chain. The list
   of formats had been written out in three places -- the chain, a `_FORMATS` dict
   the chain ignored, and a hardcoded list in `available_formats()` -- which could
@@ -241,8 +260,8 @@ rewired — and `order` carries the same file position as a float.
   `num_generator_costs` must be accessed without parentheses:
 
   ```python
-  system.num_buses()   # before
-  system.num_buses     # after
+  system.num_buses()  # before
+  system.num_buses  # after
   ```
 
   This aligns `System` with every other model in the package (`Bus.is_pq`,

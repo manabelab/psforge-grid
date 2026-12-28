@@ -13,6 +13,7 @@ Export Methods (write):
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -178,10 +179,7 @@ class System:
             - from_file(): Auto-detect format from extension
             - parse_raw(): Standalone function alternative
         """
-        # Lazy import to avoid circular dependency
-        from psforge_grid.io.raw_parser import parse_raw
-
-        return parse_raw(filepath, strict=strict)
+        return _read(filepath, strict=strict, format_type="raw")
 
     @classmethod
     def from_matpower(cls, filepath: str | Path, *, strict: bool = False) -> System:
@@ -211,13 +209,10 @@ class System:
             - from_file(): Auto-detect format from extension
             - parse_matpower(): Standalone function alternative
         """
-        # Lazy import to avoid circular dependency
-        from psforge_grid.io.matpower_parser import parse_matpower
-
-        return parse_matpower(filepath, strict=strict)
+        return _read(filepath, strict=strict, format_type="matpower")
 
     @classmethod
-    def from_dss(cls, filepath: str | Path) -> System:
+    def from_dss(cls, filepath: str | Path, *, strict: bool = False) -> System:
         """Create a System from an OpenDSS .dss file.
 
         Factory method for creating System instances from OpenDSS script
@@ -225,13 +220,15 @@ class System:
 
         Args:
             filepath: Path to the .dss file
+            strict: Raise instead of skipping when any element cannot be read.
 
         Returns:
             System object containing all parsed power system data
 
         Raises:
             FileNotFoundError: If the specified file does not exist
-            ValueError: If the file cannot be compiled by OpenDSS
+            FileFormatError: If the file cannot be compiled by OpenDSS
+            MalformedRecordError: If ``strict`` is set and an element is unreadable
 
         Example:
             >>> system = System.from_dss("network.dss")  # doctest: +SKIP
@@ -241,9 +238,7 @@ class System:
             - from_file(): Auto-detect format from extension
             - parse_dss(): Standalone function alternative
         """
-        from psforge_grid.io.dss_parser import parse_dss
-
-        return parse_dss(filepath)
+        return _read(filepath, strict=strict, format_type="dss")
 
     @classmethod
     def from_json(cls, filepath: str | Path, *, strict: bool = False) -> System:
@@ -255,6 +250,7 @@ class System:
 
         Args:
             filepath: Path to the .psfg.json file
+            strict: Raise instead of skipping when any element cannot be read.
 
         Returns:
             System object containing all parsed power system data
@@ -270,9 +266,7 @@ class System:
             - from_file(): Auto-detect format from extension
             - parse_json(): Standalone function alternative
         """
-        from psforge_grid.io.json_parser import parse_json
-
-        return parse_json(filepath, strict=strict)
+        return _read(filepath, strict=strict, format_type="json")
 
     # =========================================================================
     # Export methods (write to file)
@@ -291,9 +285,9 @@ class System:
             - to_file(): Auto-detect format from extension
             - write_raw(): Standalone function alternative
         """
-        from psforge_grid.io.raw_writer import write_raw
+        from psforge_grid.io.factories import WriterFactory
 
-        write_raw(self, filepath)
+        WriterFactory.create("raw").write(self, filepath)
 
     def to_matpower(self, filepath: str | Path) -> None:
         """Export this System to a MATPOWER .m file.
@@ -308,9 +302,9 @@ class System:
             - to_file(): Auto-detect format from extension
             - write_matpower(): Standalone function alternative
         """
-        from psforge_grid.io.matpower_writer import write_matpower
+        from psforge_grid.io.factories import WriterFactory
 
-        write_matpower(self, filepath)
+        WriterFactory.create("matpower").write(self, filepath)
 
     def to_dss(self, filepath: str | Path) -> None:
         """Export this System to an OpenDSS .dss file.
@@ -325,9 +319,9 @@ class System:
             - to_file(): Auto-detect format from extension
             - write_dss(): Standalone function alternative
         """
-        from psforge_grid.io.dss_writer import write_dss
+        from psforge_grid.io.factories import WriterFactory
 
-        write_dss(self, filepath)
+        WriterFactory.create("dss").write(self, filepath)
 
     def to_json(
         self,
@@ -348,9 +342,9 @@ class System:
             - to_file(): Auto-detect format from extension
             - write_json(): Standalone function alternative
         """
-        from psforge_grid.io.json_writer import write_json
+        from psforge_grid.io.factories import WriterFactory
 
-        write_json(self, filepath, omit_none=omit_none)
+        WriterFactory.create("json", omit_none=omit_none).write(self, filepath)
 
     def to_file(self, filepath: str | Path) -> None:
         """Export this System to a file, auto-detecting format from extension.
@@ -379,21 +373,24 @@ class System:
     # =========================================================================
 
     @classmethod
-    def from_file(cls, filepath: str | Path) -> System:
+    def from_file(cls, filepath: str | Path, *, strict: bool = False) -> System:
         """Create a System from a power system data file.
 
         Factory method that auto-detects the file format based on extension
-        and uses the appropriate parser. Supports PSS/E RAW and future formats.
+        and uses the appropriate parser, including formats added by plugins.
 
         Args:
             filepath: Path to the data file (extension determines format)
+            strict: Raise instead of skipping when any record cannot be read.
 
         Returns:
             System object containing all parsed power system data
 
         Raises:
             FileNotFoundError: If the specified file does not exist
-            ValueError: If the file format is not recognized or invalid
+            ValueError: If the file format is not recognized or invalid, or if
+                ``strict`` is set for a plugin format that does not support it
+            MalformedRecordError: If ``strict`` is set and a record is unreadable
 
         Example:
             >>> system = System.from_file("ieee14.raw")  # doctest: +SKIP
@@ -403,11 +400,7 @@ class System:
             - from_raw(): Explicit PSS/E format loading
             - ParserFactory: Direct parser access
         """
-        # Lazy import to avoid circular dependency
-        from psforge_grid.io.factories import ParserFactory
-
-        parser = ParserFactory.from_path(filepath)
-        return parser.parse(filepath)
+        return _read(filepath, strict=strict)
 
     # =========================================================================
     # Modification methods (validated)
@@ -1486,3 +1479,39 @@ class System:
             Bus B1 (Main): Utility interconnection
         """
         return _system_text.described_elements(self)
+
+
+def _read(filepath: str | Path, *, strict: bool, format_type: str | None = None) -> System:
+    """Read a file through :class:`~psforge_grid.io.factories.ParserFactory`.
+
+    Every ``System.from_*`` method comes through here, so a parser registered
+    under a format's name is used whichever method the caller picked.
+
+    Args:
+        filepath: Path to the data file.
+        strict: Raise instead of skipping when any record cannot be read.
+        format_type: Format name, or ``None`` to go by the file extension.
+
+    Returns:
+        The parsed System.
+
+    Raises:
+        ValueError: If ``strict`` is set and the parser does not support it.
+            Reading leniently instead would break the promise ``strict`` makes.
+    """
+    # Lazy import to avoid circular dependency
+    from psforge_grid.io.factories import ParserFactory
+
+    if format_type is None:
+        parser = ParserFactory.from_path(filepath)
+    else:
+        parser = ParserFactory.create(format_type)
+
+    if not strict:
+        # Not passed on: a plugin parser may predate the argument.
+        return parser.parse(filepath)
+
+    parameters = inspect.signature(parser.parse).parameters.values()
+    if not any(p.name == "strict" or p.kind is p.VAR_KEYWORD for p in parameters):
+        raise ValueError(f"The parser for {parser.format_name} does not support strict=True")
+    return parser.parse(filepath, strict=True)

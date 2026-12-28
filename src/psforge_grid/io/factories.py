@@ -31,7 +31,7 @@ Adding a format:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from psforge_grid.io._registry import PARSERS, WRITERS, PluginError
 
@@ -249,12 +249,14 @@ class WriterFactory:
         WRITERS.register(name, target, extensions)
 
     @staticmethod
-    def create(format_type: str = "raw") -> IWriter:
+    def create(format_type: str = "raw", **options: Any) -> IWriter:
         """Create a writer instance.
 
         Args:
             format_type: Writer format name. Case-insensitive. See
                 :meth:`available_formats` for what is registered.
+            **options: Settings of that writer, e.g. ``omit_none=False`` for
+                ``"json"``. A writer that does not know one raises ``TypeError``.
 
         Returns:
             IWriter implementation ready for use
@@ -267,7 +269,7 @@ class WriterFactory:
             >>> writer.format_name
             'PSS/E RAW'
         """
-        writer: IWriter = WRITERS.create(format_type)
+        writer: IWriter = WRITERS.create(format_type, **options)
         return writer
 
     @staticmethod

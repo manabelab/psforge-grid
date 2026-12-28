@@ -172,25 +172,31 @@ system.to_json("full.psfg.json", omit_none=False)
 Define N-1 contingencies or parametric studies with minimal data:
 
 ```python
-from psforge_grid.io import load_scenarios, write_scenario
+from psforge_grid import System
+from psforge_grid.models.scenario import Modification, ScenarioDefinition, ScenarioSet
 
 # Define scenarios
-write_scenario(
-    "contingencies.psfg.json",
-    base_case="ieee14.psfg.json",
+scenario_set = ScenarioSet(
+    base=System.from_raw("ieee14.raw"),
     scenarios=[
-        {
-            "name": "N-1_Line_1-5",
-            "modifications": [
-                {"target": "branches", "match": {"from_bus_id": "B1", "to_bus_id": "B5"},
-                 "set": {"status": 0}}
-            ]
-        },
+        ScenarioDefinition(
+            name="N-1_Line_1-5",
+            modifications=[
+                Modification(
+                    target="branches",
+                    match={"from_bus_id": "B1", "to_bus_id": "B5"},
+                    set_values={"status": 0},
+                )
+            ],
+        ),
     ],
 )
 
-# Load: returns {"base": System, "N-1_Line_1-5": System, ...}
-scenarios = load_scenarios("contingencies.psfg.json")
+# The base case is stored as a path, in any format System.from_file() reads
+scenario_set.to_json("contingencies.psfg.json", base_case_path="ieee14.raw")
+
+# Load, then build every case: {"base": System, "N-1_Line_1-5": System}
+systems = ScenarioSet.from_json("contingencies.psfg.json").resolve()
 ```
 
 </details>

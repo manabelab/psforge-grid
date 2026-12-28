@@ -79,15 +79,13 @@ from __future__ import annotations
 
 import contextlib
 import math
-import warnings
 from pathlib import Path
 from typing import Any
 
+from psforge_grid.io._finish_load import finish_load
 from psforge_grid.io._id_pool import IdPool
 from psforge_grid.io.errors import (
     FileFormatError,
-    MalformedRecordError,
-    ParseWarning,
     UnsupportedVersionError,
 )
 from psforge_grid.io.parse_report import ParseReportBuilder
@@ -416,31 +414,17 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
 
     _warn_unread_blocks(sections, builder)
 
-    report = builder.build()
-    system.parse_report = report
-
     if not system.buses:
         # An empty System is indistinguishable from a genuinely empty grid, and
         # whatever reads it next -- an LLM above all -- will analyse it as real.
+        report = builder.build()
         raise FileFormatError(
             f"no bus records could be read; the file does not look like a PSS/E RAW case "
             f"({report.records_read} records read, {report.skipped_count} skipped)",
             filepath=str(filepath),
         )
 
-    if strict and report.skipped:
-        first = report.skipped[0]
-        raise MalformedRecordError(
-            f"{report.skipped_count} record(s) could not be read; first: {first.reason}",
-            filepath=str(filepath),
-            line_no=first.line_no,
-        )
-
-    # The report alone is easy to overlook, and these values look plausible.
-    for message in report.warnings:
-        warnings.warn(f"{filepath.name}: {message}", ParseWarning, stacklevel=3)
-
-    return system
+    return finish_load(system, builder, filepath, strict=strict)
 
 
 #: Placeholder for the block after the header, whose identity is only known
