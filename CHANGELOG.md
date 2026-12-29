@@ -107,6 +107,12 @@ rewired — and `order` carries the same file position as a float.
   `remove()` methods, or `dataclasses.replace(system, loads=[...])` for a changed
   copy. `System(loads=[...])` still accepts lists; a list changed afterwards no
   longer changes the system. Compare with a tuple: `system.loads == ()`.
+- **The elements of a `System` are always sorted by their `order`.** The field was
+  stored but never used, so `system.loads` and `order` could disagree. Lists,
+  written files and calculation rows now follow `order`; elements without one come
+  last, as they were given. Files that are read keep their order, because parsers
+  set `order` to the position in the file. An `order` that is not a number is
+  rejected.
 - `tags` of an element and `GeneratorCost.coefficients` are stored as tuples, so
   their contents cannot be changed in place either. Lists are still accepted.
   Compare with a tuple: `load.tags == ("area:west",)`.

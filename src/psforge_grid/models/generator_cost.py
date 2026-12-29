@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from psforge_grid.models.identity import freeze_sequence, validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,8 @@ class GeneratorCost:
                 where cost = c_n * P^n + ... + c_1 * P + c_0
             For piecewise linear (model=1): [x_1, f_1, x_2, f_2, ...]
                 where (x_i, f_i) are break points in (MW, $/hr)
-        order: Sort/display order (default: None). Parsers assign the
+        order: Position among the elements of this type in a System, smallest
+            first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
         name: Cost function name (optional, free text)
         tags: Attribute/grouping tags (``"key:value"`` convention).
@@ -79,6 +80,7 @@ class GeneratorCost:
                 model is not 1 or 2.
         """
         validate_id(self.id, "GeneratorCost")
+        validate_order(self.order)
         freeze_sequence(self, "tags")
         freeze_sequence(self, "coefficients")
         if self.model not in [1, 2]:

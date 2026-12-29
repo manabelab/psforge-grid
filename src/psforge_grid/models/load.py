@@ -9,7 +9,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from psforge_grid.models.identity import freeze_sequence, validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,8 @@ class Load:
         model_type: Load model type (default: None).
             OpenDSS convention: 1=constant PQ, 2=constant Z, 5=ZIP, etc.
             None means the source format did not provide this information.
-        order: Sort/display order (default: None). Parsers assign the
+        order: Position among the elements of this type in a System, smallest
+            first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
         name: Load name (optional, free text)
         tags: Attribute/grouping tags. Hierarchies use the ``"key:value"``
@@ -86,6 +87,7 @@ class Load:
                 status is not 0 or 1.
         """
         validate_id(self.id, "Load")
+        validate_order(self.order)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(

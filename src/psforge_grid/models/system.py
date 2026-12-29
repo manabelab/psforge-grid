@@ -14,6 +14,7 @@ Export Methods (write):
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -111,6 +112,11 @@ def _changed(
         return old
 
 
+def _sorted(elements: Iterable[Any]) -> tuple[Any, ...]:
+    """Sort elements by ``order``; those without one stay last, as they were."""
+    return tuple(sorted(elements, key=lambda e: math.inf if e.order is None else e.order))
+
+
 #: The fields of System that hold elements, in the order of System.elements().
 _ELEMENT_FIELDS = ("buses", "branches", "generators", "loads", "shunts", "generator_costs")
 
@@ -163,6 +169,12 @@ class System:
           ``add_*()``, :meth:`update`, :meth:`change_id` and :meth:`remove`,
           which check the ids and references. Lists are accepted here, and are
           not checked against each other: see :meth:`validate`
+        - The elements of each type are always sorted by ``order``; there is no
+          second order to keep track of. Lists shown, rows written to a file and
+          the bus rows of a calculation all follow it. Elements with the same
+          ``order``, or with none, keep the order they were given in, and those
+          with none come last. To move an element, change its ``order``:
+          ``system.update("B9", order=2.5)``
         - ``dataclasses.replace(system, loads=[...])`` makes a changed copy. The
           copy shares the diagrams, and starts without the recorded
           :meth:`assumptions`
@@ -204,7 +216,7 @@ class System:
     parse_report: ParseReport | None = None
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Store elements as tuples, and refuse to exchange them afterwards.
+        """Store elements as sorted tuples, and refuse to exchange them afterwards.
 
         Appending to ``system.loads`` or assigning a new list to it would skip
         the checks on ids and references.
@@ -216,12 +228,12 @@ class System:
                     f"and remove() methods, or make a new system with "
                     f"dataclasses.replace(system, {name}=[...])."
                 )
-            value = tuple(value)
+            value = _sorted(value)
         super().__setattr__(name, value)
 
     def _set_elements(self, name: str, elements: Iterable[Any]) -> None:
         """Exchange the elements of one type. The caller has checked them."""
-        self.__dict__[name] = tuple(elements)
+        self.__dict__[name] = _sorted(elements)
 
     def __repr__(self) -> str:
         """Return a one-line summary instead of dumping every component.
@@ -730,7 +742,8 @@ class System:
 
         Elements cannot be assigned to directly: ``load.p_load = 0.5`` raises.
         This builds a new element from the old one and puts it in the same
-        place, so the element's own checks run on the new values. One method
+        place (elsewhere if ``order`` changes), so the element's own checks run on the new values.
+        One method
         serves every element type because ids are unique across all of them.
 
         Nothing is changed if any check fails. An element fetched earlier keeps

@@ -238,6 +238,45 @@ class TestElementListsAreFixed:
             assert small_system.num_buses == 2
 
 
+class TestOrder:
+    """The elements of a system are always sorted by their order."""
+
+    @staticmethod
+    def make(*orders: float | None) -> System:
+        loads = [Load(f"LD{n}", bus_id="B1", p_load=0.1, order=o) for n, o in enumerate(orders, 1)]
+        return System(buses=[Bus("B1", bus_type=3)], loads=loads)
+
+    @staticmethod
+    def ids(system: System) -> list[str]:
+        return [load.id for load in system.loads]
+
+    def test_sorted_when_made(self) -> None:
+        assert self.ids(self.make(3.0, None, 1, 2.0, None)) == ["LD3", "LD4", "LD1", "LD2", "LD5"]
+
+    def test_equal_or_missing_orders_keep_their_place(self) -> None:
+        assert self.ids(self.make(1.0, 1.0, 1.0)) == ["LD1", "LD2", "LD3"]
+        assert self.ids(self.make(None, None)) == ["LD1", "LD2"]
+
+    def test_added_between_two(self) -> None:
+        system = self.make(1.0, 2.0)
+        system.add_load(Load("LD9", bus_id="B1", p_load=0.1, order=1.5))
+        system.add_load(Load("LD10", bus_id="B1", p_load=0.1))
+        assert self.ids(system) == ["LD1", "LD9", "LD2", "LD10"]
+
+    def test_update_moves_elements(self) -> None:
+        system = self.make(1.0, 2.0, 3.0)
+        system.update("LD3", order=0.5)
+        assert self.ids(system) == ["LD3", "LD1", "LD2"]
+        system.update_many({"LD1": {"order": 9.0, "p_load": 0.7}, "LD3": {"order": 8.0}})
+        assert self.ids(system) == ["LD2", "LD3", "LD1"]
+        assert [load.p_load for load in system.loads] == [0.1, 0.1, 0.7]
+
+    @pytest.mark.parametrize("order", ["first", float("nan"), [1]])
+    def test_unusable_order_is_rejected(self, order: object) -> None:
+        with pytest.raises(UpdateError, match="Load LD1: Invalid order"):
+            self.make(1.0).update("LD1", order=order)
+
+
 class TestAddGeneratorCost:
     """Tests for System.add_generator_cost()."""
 

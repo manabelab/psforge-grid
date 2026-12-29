@@ -9,7 +9,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from psforge_grid.models.identity import freeze_sequence, validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,8 @@ class Bus:
             PSS/E RAW and MATPOWER provide this; None means the source
             format did not provide one. Writers that require an integer
             bus number (RAW, MATPOWER) assign one when this is None.
-        order: Sort/display order (default: None). Parsers assign the
+        order: Position among the elements of this type in a System, smallest
+            first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...); a float so a
             new element can be inserted between two existing ones (e.g. 1.5).
         name: Bus name (optional, free text)
@@ -86,6 +87,7 @@ class Bus:
                 bus_type is not 1, 2, 3, or 4.
         """
         validate_id(self.id, "Bus")
+        validate_order(self.order)
         freeze_sequence(self, "tags")
         if self.bus_type not in [1, 2, 3, 4]:
             raise ValueError(
