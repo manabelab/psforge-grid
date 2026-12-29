@@ -742,9 +742,9 @@ class System:
 
         Elements cannot be assigned to directly: ``load.p_load = 0.5`` raises.
         This builds a new element from the old one and puts it in the same
-        place (elsewhere if ``order`` changes), so the element's own checks run on the new values.
-        One method
-        serves every element type because ids are unique across all of them.
+        place (another one if ``order`` changes), so the element's own checks run
+        on the new values. One method serves every element type because ids are
+        unique across all of them.
 
         Nothing is changed if any check fails. An element fetched earlier keeps
         its old values; use the returned one.
