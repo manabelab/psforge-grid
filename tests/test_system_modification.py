@@ -240,9 +240,9 @@ class TestUpdate:
             ("LD9", {"p_load": 0.5}, "No element with id 'LD9'"),
             ("LD1", {"p_laod": 0.5}, "Load LD1: no such field: p_laod.*p_load"),
             ("LD1", {"id": "LD2"}, "cannot change an id"),
-            ("BR1", {"status": 7}, "status"),
-            ("LD1", {"bus_id": "B9"}, "Bus 'B9' not found"),
-            ("BR1", {"to_bus_id": "B9"}, "Bus 'B9' not found"),
+            ("BR1", {"status": 7}, "Branch BR1: .*status"),
+            ("LD1", {"bus_id": "B9"}, "Load LD1: bus_id 'B9' not in system"),
+            ("BR1", {"to_bus_id": "B9"}, "Branch BR1: to_bus_id 'B9' not in system"),
         ],
     )
     def test_a_wrong_request_changes_nothing(
@@ -257,7 +257,7 @@ class TestUpdate:
         small_system.generator_costs.append(
             GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
         )
-        with pytest.raises(ValueError, match="Generator 'G9' not found"):
+        with pytest.raises(ValueError, match="generator_id 'G9' not in system"):
             small_system.update("GC1", generator_id="G9")
 
     def test_a_duplicate_id_is_refused(self, small_system: System) -> None:
@@ -265,6 +265,38 @@ class TestUpdate:
         small_system.generators.append(Generator("LD1", bus_id="B1", p_gen=0.1))
         with pytest.raises(ValueError, match="'LD1' is used by Generator and Load"):
             small_system.update("LD1", status=0)
+
+
+class TestUpdateMany:
+    """Tests for System.update_many()."""
+
+    def test_changes_elements_of_different_types(self, small_system: System) -> None:
+        new = small_system.update_many(
+            {"LD1": {"p_load": 0.5, "q_load": 0.0}, "BR1": {"status": 0}, "B1": {}}
+        )
+        assert (small_system.loads[0].p_load, small_system.loads[0].q_load) == (0.5, 0.0)
+        assert small_system.branches[0].status == 0
+        assert list(new) == ["LD1", "BR1", "B1"]
+        assert all(small_system.get_element(id_) is element for id_, element in new.items())
+
+    @pytest.mark.parametrize(
+        ("bad", "message"),
+        [
+            ({"LD9": {"p_load": 0.5}}, "'LD9'"),
+            ({"G1": {"status": 7}}, "Generator G1"),
+            ({"BR1": {"to_bus_id": "B9"}}, "Branch BR1"),
+        ],
+    )
+    def test_one_mistake_changes_nothing(
+        self, small_system: System, bad: dict[str, dict[str, object]], message: str
+    ) -> None:
+        before = list(small_system.elements())
+        with pytest.raises(ValueError, match=message):
+            small_system.update_many({"LD1": {"p_load": 0.5}, **bad, "B2": {"base_kv": 66.0}})
+        assert list(small_system.elements()) == before
+
+    def test_nothing_to_change(self, small_system: System) -> None:
+        assert small_system.update_many({}) == {}
 
 
 class TestSystemValidation:

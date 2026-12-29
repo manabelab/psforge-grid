@@ -50,6 +50,8 @@ rewired — and `order` carries the same file position as a float.
 - `System.get_element(id)` — cross-type lookup by unified id.
 - `System.update(id, **fields)` — change an element of any type by its id. The new
   values are checked, and nothing changes if one is wrong.
+- `System.update_many({id: {field: value}})` — the same for several elements, of
+  any mix of types. One mistake leaves the whole system as it was.
 - `System.elements()` — iterate over every element of every type.
 - `System.used_ids()` — every element id in the system.
 - `System.assign_ids()` — opt-in regeneration of all ids by the standard

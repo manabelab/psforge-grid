@@ -14,7 +14,7 @@ Export Methods (write):
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +34,38 @@ if TYPE_CHECKING:
     from psforge_grid.io.parse_report import ParseReport
 
     Element = Bus | Branch | Generator | Load | Shunt | GeneratorCost
+
+
+def _changed(
+    old: Element, changes: Mapping[str, Any], known_ids: Mapping[str, set[str]]
+) -> Element:
+    """Return a checked copy of ``old`` with the new values, for System.update_many().
+
+    Args:
+        old: Element to start from.
+        changes: New values by field name.
+        known_ids: For each reference field, the ids it may name.
+    """
+    label = f"{type(old).__name__} {old.id}"
+    if "id" in changes:
+        raise ValueError(
+            f"{label}: update() cannot change an id, because other "
+            "elements refer to it. assign_ids() renumbers all ids consistently."
+        )
+    names = [f.name for f in fields(old) if f.name != "id"]
+    unknown = [name for name in changes if name not in names]
+    if unknown:
+        raise ValueError(
+            f"{label}: no such field: {', '.join(unknown)}. "
+            f"Fields of {type(old).__name__}: {', '.join(names)}"
+        )
+    for name, ids in known_ids.items():
+        if name in changes and changes[name] not in ids:
+            raise ValueError(f"{label}: {name} {changes[name]!r} not in system")
+    try:
+        return replace(old, **changes)
+    except ValueError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
 
 
 @dataclass(repr=False)
@@ -568,6 +600,39 @@ class System:
             >>> system.get_element("LD1").q_load
             0.1
         """
+        return self.update_many({element_id: changes})[element_id]
+
+    def update_many(self, changes: Mapping[str, Mapping[str, Any]]) -> dict[str, Element]:
+        """Change fields of several elements at once, all of them or none.
+
+        Works like :meth:`update` for each id. Element types can be mixed. Every
+        new element is built and checked before the first one is put in place,
+        so a mistake in one leaves the whole system as it was.
+
+        Args:
+            changes: New values by field name, for each element id.
+
+        Returns:
+            The new elements by id.
+
+        Raises:
+            ValueError: As for :meth:`update`. The message names the element.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load, Generator
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)],
+            ...     generators=[Generator("G1", bus_id="B1", p_gen=0.3)],
+            ...     loads=[Load("LD1", bus_id="B1", p_load=0.3)],
+            ... )
+            >>> new = system.update_many({"LD1": {"p_load": 0.5}, "G1": {"p_gen": 0.5}})
+            >>> new["LD1"].p_load, system.generators[0].p_gen
+            (0.5, 0.5)
+
+            The same change for many elements:
+
+            >>> new = system.update_many({load.id: {"status": 0} for load in system.loads})
+        """
         lists: tuple[list[Any], ...] = (
             self.buses,
             self.branches,
@@ -576,45 +641,35 @@ class System:
             self.shunts,
             self.generator_costs,
         )
-        found = [
-            (elements, i)
-            for elements in lists
-            for i, element in enumerate(elements)
-            if element.id == element_id
-        ]
-        if not found:
-            raise ValueError(f"No element with id {element_id!r} in this system.")
-        if len(found) > 1:
-            kinds = " and ".join(type(elements[i]).__name__ for elements, i in found)
-            raise ValueError(
-                f"Id {element_id!r} is used by {kinds}, so it is not clear which one to "
-                "change. Give each its own id first."
-            )
-        elements, position = found[0]
-        old: Element = elements[position]
-        kind = type(old).__name__
+        places: dict[str, list[tuple[list[Any], int]]] = {id_: [] for id_ in changes}
+        for elements in lists:
+            for position, element in enumerate(elements):
+                if element.id in places:
+                    places[element.id].append((elements, position))
+        bus_ids = {bus.id for bus in self.buses}
+        known_ids = {
+            "bus_id": bus_ids,
+            "from_bus_id": bus_ids,
+            "to_bus_id": bus_ids,
+            "generator_id": {gen.id for gen in self.generators},
+        }
 
-        if "id" in changes:
-            raise ValueError(
-                f"{kind} {element_id}: update() cannot change an id, because other "
-                "elements refer to it. assign_ids() renumbers all ids consistently."
-            )
-        known = [f.name for f in fields(old) if f.name != "id"]
-        unknown = [name for name in changes if name not in known]
-        if unknown:
-            raise ValueError(
-                f"{kind} {element_id}: no such field: {', '.join(unknown)}. "
-                f"Fields of {kind}: {', '.join(known)}"
-            )
-        for name in changes.keys() & {"bus_id", "from_bus_id", "to_bus_id"}:
-            self._check_bus_exists(changes[name])
-        if "generator_id" in changes and not any(
-            gen.id == changes["generator_id"] for gen in self.generators
-        ):
-            raise ValueError(f"Generator {changes['generator_id']!r} not found in system.")
+        new: dict[str, Element] = {}
+        for id_, found in places.items():
+            if not found:
+                raise ValueError(f"No element with id {id_!r} in this system.")
+            if len(found) > 1:
+                kinds = " and ".join(type(elements[i]).__name__ for elements, i in found)
+                raise ValueError(
+                    f"Id {id_!r} is used by {kinds}, so it is not clear which one to "
+                    "change. Give each its own id first."
+                )
+            elements, position = found[0]
+            new[id_] = _changed(elements[position], changes[id_], known_ids)
 
-        new: Element = replace(old, **changes)
-        elements[position] = new
+        for id_, element in new.items():
+            elements, position = places[id_][0]
+            elements[position] = element
         return new
 
     # =========================================================================
