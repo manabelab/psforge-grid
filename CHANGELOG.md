@@ -54,6 +54,8 @@ rewired — and `order` carries the same file position as a float.
   any mix of types. One mistake leaves the whole system as it was.
   Both raise `UpdateError`, a `ValueError` whose `errors` lists every mistake.
 - `System.change_id(old, new)` — change one id and every reference to it.
+- `System.add_tags(id, *tags)` and `System.remove_tags(id, *tags)` — change some
+  tags of an element and keep the others.
 - `System.remove(*ids)` — remove elements of any type, all of them or none. It
   refuses while an element that stays refers to one that would go.
 - `System.add_generator_cost(cost)` — checks the id and the generator first.
