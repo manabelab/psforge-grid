@@ -347,11 +347,6 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     if not filepath.exists():
         raise FileNotFoundError(f"File not found: {filepath}")
 
-    system = System()
-
-    # Set system name from filename
-    system.name = filepath.name
-
     builder = ParseReportBuilder(format="raw")
 
     try:
@@ -371,50 +366,26 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     base_mva, case_title, revision = _parse_case_id(
         sections.get("CASE_ID", []), builder, str(filepath)
     )
-    system.base_mva = base_mva
-    if case_title:
-        system.description = case_title
-
     ids = IdPool(str(filepath))
 
-    # Parse BUS DATA section (first: every other element references buses)
-    if "BUS_DATA" in sections:
-        system.buses = _parse_bus_data(sections["BUS_DATA"], builder, ids)
-
-    # Parse LOAD DATA section
-    if "LOAD_DATA" in sections:
-        system.loads = _parse_load_data(sections["LOAD_DATA"], system.base_mva, builder, ids)
-
-    # Parse FIXED SHUNT DATA section
-    if "FIXED_SHUNT_DATA" in sections:
-        system.shunts = _parse_fixed_shunt_data(
-            sections["FIXED_SHUNT_DATA"], system.base_mva, builder, ids
-        )
-
-    # Parse GENERATOR DATA section
-    if "GENERATOR_DATA" in sections:
-        system.generators = _parse_generator_data(
-            sections["GENERATOR_DATA"], system.base_mva, builder, ids
-        )
-
-    # Parse BRANCH DATA section
-    if "BRANCH_DATA" in sections:
-        system.branches = _parse_branch_data(sections["BRANCH_DATA"], builder, ids, revision)
-
-    # Parse TRANSFORMER DATA section (v34 format). Transformers are Branch
-    # elements too, so they continue the branch sequence.
-    if "TRANSFORMER_DATA" in sections:
-        transformer_branches = _parse_transformer_data(
-            sections["TRANSFORMER_DATA"],
-            builder,
-            ids,
-            start_order=float(len(system.branches)) + 1.0,
-        )
-        system.branches.extend(transformer_branches)
+    # Buses first: every other element references them.
+    buses = _parse_bus_data(sections.get("BUS_DATA", []), builder, ids)
+    loads = _parse_load_data(sections.get("LOAD_DATA", []), base_mva, builder, ids)
+    shunts = _parse_fixed_shunt_data(sections.get("FIXED_SHUNT_DATA", []), base_mva, builder, ids)
+    generators = _parse_generator_data(sections.get("GENERATOR_DATA", []), base_mva, builder, ids)
+    branches = _parse_branch_data(sections.get("BRANCH_DATA", []), builder, ids, revision)
+    # Transformers (v34 format) are Branch elements too, so they continue the
+    # branch sequence.
+    branches += _parse_transformer_data(
+        sections.get("TRANSFORMER_DATA", []),
+        builder,
+        ids,
+        start_order=float(len(branches)) + 1.0,
+    )
 
     _warn_unread_blocks(sections, builder)
 
-    if not system.buses:
+    if not buses:
         # An empty System is indistinguishable from a genuinely empty grid, and
         # whatever reads it next -- an LLM above all -- will analyse it as real.
         report = builder.build()
@@ -424,6 +395,16 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
             filepath=str(filepath),
         )
 
+    system = System(
+        buses=buses,
+        branches=branches,
+        generators=generators,
+        loads=loads,
+        shunts=shunts,
+        base_mva=base_mva,
+        name=filepath.name,
+        description=case_title or None,
+    )
     return finish_load(system, builder, filepath, strict=strict)
 
 

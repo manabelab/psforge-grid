@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -105,7 +106,9 @@ class TestLoadingWarnsAboutMistakes:
 
     def test_many_mistakes_make_one_short_warning(self, tmp_path: Path) -> None:
         system = _system()
-        system.loads = [Load(f"LD{n}", bus_id="B99", p_load=0.1) for n in range(1, 51)]
+        system = replace(
+            system, loads=[Load(f"LD{n}", bus_id="B99", p_load=0.1) for n in range(1, 51)]
+        )
         path = tmp_path / "tiny.psfg.json"
         system.to_json(path)
         with pytest.warns(ValidationWarning) as caught:
@@ -164,7 +167,7 @@ class TestDuplicatesAreRefused:
     def test_json_id(self, tmp_path: Path, extra: Branch, places: str) -> None:
         path = tmp_path / "twice.psfg.json"
         system = _system()
-        system.branches.append(extra)
+        system = replace(system, branches=[*system.branches, extra])
         system.to_json(path)
         with pytest.raises(DuplicateIdError, match=f"id '{extra.id}' is used by both {places}"):
             System.from_json(path)
@@ -205,7 +208,7 @@ class TestSkippedRecordsAreAnnounced:
 
         with pytest.warns(ParseWarning, match=r"1 record\(s\) could not be read.*LOAD DATA"):
             system = System.from_raw(path)
-        assert system.loads == []
+        assert system.loads == ()
         assert system.validate() == []
 
     def test_matpower(self, tmp_path: Path) -> None:
@@ -216,7 +219,9 @@ class TestSkippedRecordsAreAnnounced:
 
     def test_many_skipped_records_make_one_short_warning(self, tmp_path: Path) -> None:
         system = _system()
-        system.loads = [Load(f"LD{n}", bus_id="B2", p_load=0.1) for n in range(1, 51)]
+        system = replace(
+            system, loads=[Load(f"LD{n}", bus_id="B2", p_load=0.1) for n in range(1, 51)]
+        )
         path = tmp_path / "tiny.psfg.json"
         system.to_json(path)
         data = json.loads(path.read_text())
@@ -226,7 +231,7 @@ class TestSkippedRecordsAreAnnounced:
         path.write_text(json.dumps(data))
         with pytest.warns(ParseWarning) as caught:
             loaded = System.from_json(path)
-        assert loaded.loads == []
+        assert loaded.loads == ()
         assert len(caught) == 1
         assert "50 element(s)" in str(caught[0].message)
         assert "and 47 more" in str(caught[0].message)

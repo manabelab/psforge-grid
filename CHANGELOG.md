@@ -54,6 +54,9 @@ rewired — and `order` carries the same file position as a float.
   any mix of types. One mistake leaves the whole system as it was.
   Both raise `UpdateError`, a `ValueError` whose `errors` lists every mistake.
 - `System.change_id(old, new)` — change one id and every reference to it.
+- `System.remove(*ids)` — remove elements of any type, all of them or none. It
+  refuses while an element that stays refers to one that would go.
+- `System.add_generator_cost(cost)` — checks the id and the generator first.
 - `System.elements()` — iterate over every element of every type.
 - `System.used_ids()` — every element id in the system.
 - `System.assign_ids()` — opt-in regeneration of all ids by the standard
@@ -94,8 +97,14 @@ rewired — and `order` carries the same file position as a float.
   `system.update("LD1", p_load=0.5)`, or `dataclasses.replace()` for an element
   that is not in a system. An assignment used to skip every check, so `status=7`
   or a broken id went unnoticed. `assign_ids()`, `assign_default_ratings()` and
-  `assign_default_reactances()` now put new elements in the lists; an element
+  `assign_default_reactances()` now put new elements in the system; an element
   fetched before the call keeps its old values.
+- **The elements of a `System` are stored as tuples.** `system.loads.append(...)`,
+  `system.loads[0] = ...` and `system.loads = [...]` raise, because they skipped
+  the checks on ids and references. Use the `add_*()`, `update()`, `change_id()` and
+  `remove()` methods, or `dataclasses.replace(system, loads=[...])` for a changed
+  copy. `System(loads=[...])` still accepts lists; a list changed afterwards no
+  longer changes the system. Compare with a tuple: `system.loads == ()`.
 - `tags` of an element and `GeneratorCost.coefficients` are stored as tuples, so
   their contents cannot be changed in place either. Lists are still accepted.
   Compare with a tuple: `load.tags == ("area:west",)`.

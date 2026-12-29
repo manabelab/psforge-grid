@@ -35,17 +35,42 @@ if TYPE_CHECKING:
     from psforge_grid.io.parse_report import ParseReport
 
     Element = Bus | Branch | Generator | Load | Shunt | GeneratorCost
-    _Place = tuple[list[Any], int]  # a list of the System, and the index in it
+    _Place = tuple[str, int]  # a field of the System, and the index in it
+
+
+def _reference_fields(element: Element) -> tuple[str, ...]:
+    """Return the names of the fields that hold the id of another element."""
+    if isinstance(element, Bus):
+        return ()
+    if isinstance(element, Branch):
+        return ("from_bus_id", "to_bus_id")
+    return ("generator_id",) if isinstance(element, GeneratorCost) else ("bus_id",)
+
+
+def _references(element: Element) -> list[str]:
+    """Return the ids of the elements this one refers to."""
+    return [getattr(element, name) for name in _reference_fields(element)]
+
+
+#: What to call an element of each field in a message.
+_KINDS = {
+    "buses": "Bus",
+    "branches": "Branch",
+    "generators": "Generator",
+    "loads": "Load",
+    "shunts": "Shunt",
+    "generator_costs": "GeneratorCost",
+}
 
 
 def _not_one(id_: str, found: Sequence[_Place]) -> str:
     """Say why an id that names no element, or several, cannot be used."""
     if not found:
         return f"No element with id {id_!r} in this system"
-    kinds = " and ".join(type(elements[i]).__name__ for elements, i in found)
+    kinds = " and ".join(_KINDS[name] for name, _ in found)
     return (
         f"Id {id_!r} is used by {kinds}, so it is not clear which one to "
-        "change. Give each its own id first"
+        "change. Correct the data this system was made from"
     )
 
 
@@ -86,6 +111,10 @@ def _changed(
         return old
 
 
+#: The fields of System that hold elements, in the order of System.elements().
+_ELEMENT_FIELDS = ("buses", "branches", "generators", "loads", "shunts", "generator_costs")
+
+
 @dataclass(repr=False)
 class System:
     """Power system container class.
@@ -95,12 +124,12 @@ class System:
     Hub & Spoke architecture for psforge ecosystem.
 
     Attributes:
-        buses: List of Bus objects representing network nodes
-        branches: List of Branch objects representing transmission lines/transformers
-        generators: List of Generator objects representing generation units
-        loads: List of Load objects representing electrical consumption
-        shunts: List of Shunt objects representing capacitors/reactors
-        generator_costs: List of GeneratorCost objects for OPF/UC formulations
+        buses: Bus objects representing network nodes
+        branches: Branch objects representing transmission lines/transformers
+        generators: Generator objects representing generation units
+        loads: Load objects representing electrical consumption
+        shunts: Shunt objects representing capacitors/reactors
+        generator_costs: GeneratorCost objects for OPF/UC formulations
         base_mva: System base MVA for per-unit conversion (default: 100.0)
         frequency_hz: System frequency [Hz] (default: None).
             50 Hz for Japan/Europe, 60 Hz for North America.
@@ -129,6 +158,14 @@ class System:
             None if the source format does not provide geographic data.
 
     Note:
+        - The element fields (``buses`` ... ``generator_costs``) are stored as
+          tuples and cannot be assigned to afterwards. Change them with
+          ``add_*()``, :meth:`update`, :meth:`change_id` and :meth:`remove`,
+          which check the ids and references. Lists are accepted here, and are
+          not checked against each other: see :meth:`validate`
+        - ``dataclasses.replace(system, loads=[...])`` makes a changed copy. The
+          copy shares the diagrams, and starts without the recorded
+          :meth:`assumptions`
         - All per-unit values in components are based on base_mva
         - This class serves as the primary interface between I/O parsers and analysis algorithms
         - Every element carries a unified ``id`` (unique string across the
@@ -145,12 +182,12 @@ class System:
         ... )
     """
 
-    buses: list[Bus] = field(default_factory=list)
-    branches: list[Branch] = field(default_factory=list)
-    generators: list[Generator] = field(default_factory=list)
-    loads: list[Load] = field(default_factory=list)
-    shunts: list[Shunt] = field(default_factory=list)
-    generator_costs: list[GeneratorCost] = field(default_factory=list)
+    buses: Sequence[Bus] = ()
+    branches: Sequence[Branch] = ()
+    generators: Sequence[Generator] = ()
+    loads: Sequence[Load] = ()
+    shunts: Sequence[Shunt] = ()
+    generator_costs: Sequence[GeneratorCost] = ()
     base_mva: float = 100.0
     frequency_hz: float | None = None
     name: str = ""
@@ -165,6 +202,26 @@ class System:
     #: ``None`` for a System built in memory. See
     #: :class:`~psforge_grid.io.parse_report.ParseReport`.
     parse_report: ParseReport | None = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Store elements as tuples, and refuse to exchange them afterwards.
+
+        Appending to ``system.loads`` or assigning a new list to it would skip
+        the checks on ids and references.
+        """
+        if name in _ELEMENT_FIELDS:
+            if name in self.__dict__:
+                raise AttributeError(
+                    f"System.{name} cannot be assigned to. Use the add_*(), update(), change_id() "
+                    f"and remove() methods, or make a new system with "
+                    f"dataclasses.replace(system, {name}=[...])."
+                )
+            value = tuple(value)
+        super().__setattr__(name, value)
+
+    def _set_elements(self, name: str, elements: Iterable[Any]) -> None:
+        """Exchange the elements of one type. The caller has checked them."""
+        self.__dict__[name] = tuple(elements)
 
     def __repr__(self) -> str:
         """Return a one-line summary instead of dumping every component.
@@ -479,8 +536,7 @@ class System:
         """Add a bus with validation.
 
         Validates that the bus id is not already used anywhere in the
-        system before adding. Use this method instead of direct list append
-        for safer system modification.
+        system before adding.
 
         Args:
             bus: Bus to add
@@ -492,7 +548,7 @@ class System:
             >>> system.add_bus(Bus("B15", bus_type=1, base_kv=33.0))
         """
         self._check_new_id(bus.id)
-        self.buses.append(bus)
+        self._set_elements("buses", (*self.buses, bus))
 
     def add_branch(self, branch: Branch) -> None:
         """Add a branch with validation.
@@ -522,7 +578,7 @@ class System:
                 f"to_bus_id {branch.to_bus_id!r} not found in system. "
                 f"Available bus ids: {sorted(bus_ids)}"
             )
-        self.branches.append(branch)
+        self._set_elements("branches", (*self.branches, branch))
 
     def add_generator(self, generator: Generator) -> None:
         """Add a generator with validation.
@@ -542,7 +598,7 @@ class System:
         """
         self._check_new_id(generator.id)
         self._check_bus_exists(generator.bus_id)
-        self.generators.append(generator)
+        self._set_elements("generators", (*self.generators, generator))
 
     def add_shunt(self, shunt: Shunt) -> None:
         """Add a shunt device with validation.
@@ -562,7 +618,7 @@ class System:
         """
         self._check_new_id(shunt.id)
         self._check_bus_exists(shunt.bus_id)
-        self.shunts.append(shunt)
+        self._set_elements("shunts", (*self.shunts, shunt))
 
     def add_load(self, load: Load) -> None:
         """Add a load with validation.
@@ -582,7 +638,92 @@ class System:
         """
         self._check_new_id(load.id)
         self._check_bus_exists(load.bus_id)
-        self.loads.append(load)
+        self._set_elements("loads", (*self.loads, load))
+
+    def add_generator_cost(self, cost: GeneratorCost) -> None:
+        """Add a generator cost with validation.
+
+        Validates that the id is unused and that the generator exists in the
+        system before adding.
+
+        Args:
+            cost: GeneratorCost to add
+
+        Raises:
+            ValueError: If the id already exists, or if generator_id is not
+                found in the system.
+
+        Example:
+            >>> system.add_generator_cost(
+            ...     GeneratorCost("GC9", generator_id="G1", model=2, coefficients=[20.0, 0.0])
+            ... )
+        """
+        self._check_new_id(cost.id)
+        if not any(gen.id == cost.generator_id for gen in self.generators):
+            raise ValueError(
+                f"Generator {cost.generator_id!r} not found in system. "
+                "Add the generator first with add_generator()."
+            )
+        self._set_elements("generator_costs", (*self.generator_costs, cost))
+
+    def remove(self, *element_ids: str) -> tuple[Element, ...]:
+        """Remove elements by id, all of them or none.
+
+        An element that others refer to can only be removed together with them:
+        a bus with its branches, generators, loads and shunts, a generator with
+        its costs. Positions and labels in the diagrams are removed too.
+
+        To take an element out of service instead, use
+        ``system.update(id, status=0)``.
+
+        Args:
+            *element_ids: Ids of the elements to remove.
+
+        Returns:
+            The removed elements, in the order of the ids.
+
+        Raises:
+            UpdateError: If an id is unknown or used twice, or if an element
+                that stays refers to one that would go.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1)],
+            ...     loads=[Load("LD1", bus_id="B2", p_load=0.3)],
+            ... )
+            >>> system.remove("B2")
+            Traceback (most recent call last):
+            ...
+            psforge_grid.models.errors.UpdateError: Load LD1 refers to 'B2'. Remove it too, or connect it elsewhere first
+            >>> [element.id for element in system.remove("B2", "LD1")]
+            ['B2', 'LD1']
+        """
+        places = self._places(element_ids)
+        gone = set(places)
+        errors = [_not_one(id_, found) for id_, found in places.items() if len(found) != 1]
+        errors += [
+            f"{type(element).__name__} {element.id} refers to {target!r}. "
+            "Remove it too, or connect it elsewhere first"
+            for element in self.elements()
+            if element.id not in gone
+            for target in dict.fromkeys(_references(element))
+            if target in gone
+        ]
+        if errors:
+            raise UpdateError(errors)
+
+        removed = tuple(getattr(self, name)[i] for ((name, i),) in places.values())
+        for name in {name for ((name, _),) in places.values()}:
+            self._set_elements(name, (e for e in getattr(self, name) if e.id not in gone))
+        for diagram in (self.diagram_schematic, self.diagram_geographic):
+            if diagram is None:
+                continue
+            for keyed in (diagram.bus_positions, diagram.branch_routes):
+                for id_ in gone & keyed.keys():
+                    del keyed[id_]
+            diagram.labels[:] = [label for label in diagram.labels if label.element_id not in gone]
+        return removed
 
     def update(self, element_id: str, /, **changes: Any) -> Element:
         """Change fields of one element, found by its id.
@@ -674,14 +815,13 @@ class System:
             if len(found) != 1:
                 errors.append(_not_one(id_, found))
             else:
-                elements, position = found[0]
-                new[id_] = _changed(elements[position], changes[id_], known_ids, errors)
+                name, position = found[0]
+                old = getattr(self, name)[position]
+                new[id_] = _changed(old, changes[id_], known_ids, errors)
         if errors:
             raise UpdateError(errors)
 
-        for id_, element in new.items():
-            elements, position = places[id_][0]
-            elements[position] = element
+        self._exchange({places[id_][0]: element for id_, element in new.items()})
         return new
 
     def change_id(self, old_id: str, new_id: str) -> Element:
@@ -719,8 +859,8 @@ class System:
         found = self._places([old_id])[old_id]
         if len(found) != 1:
             raise UpdateError([_not_one(old_id, found)])
-        elements, position = found[0]
-        old: Element = elements[position]
+        name, position = found[0]
+        old: Element = getattr(self, name)[position]
         if new_id == old_id:
             return old
         if new_id in self.used_ids():
@@ -729,47 +869,39 @@ class System:
             new: Element = replace(old, id=new_id)
         except ValueError as exc:
             raise UpdateError([f"{type(old).__name__} {old_id}: {exc}"]) from exc
-        elements[position] = new
+        self._exchange({(name, position): new})
         self._change_references({old_id: new_id})
         return new
 
     def _places(self, ids: Iterable[str]) -> dict[str, list[_Place]]:
         """Find where the elements with these ids are, in one pass over the system."""
         places: dict[str, list[_Place]] = {id_: [] for id_ in ids}
-        lists: tuple[list[Any], ...] = (
-            self.buses,
-            self.branches,
-            self.generators,
-            self.loads,
-            self.shunts,
-            self.generator_costs,
-        )
-        for elements in lists:
-            for position, element in enumerate(elements):
+        for name in _ELEMENT_FIELDS:
+            for position, element in enumerate(getattr(self, name)):
                 if element.id in places:
-                    places[element.id].append((elements, position))
+                    places[element.id].append((name, position))
         return places
 
-    def _change_references(self, new_ids: Mapping[str, str]) -> None:
-        """Point every reference to an old id at the new one.
+    def _exchange(self, new: Mapping[_Place, Element]) -> None:
+        """Put new elements in these places. The caller has checked them."""
+        for name in dict.fromkeys(name for name, _ in new):
+            old = getattr(self, name)
+            self._set_elements(name, (new.get((name, i), e) for i, e in enumerate(old)))
 
-        The lists are changed in place, so another name for the same list sees
-        the new elements too.
-        """
+    def _change_references(self, new_ids: Mapping[str, str]) -> None:
+        """Point every reference to an old id at the new one."""
 
         def new(id_: str) -> str:
             return new_ids.get(id_, id_)
 
-        self.branches[:] = [
-            replace(br, from_bus_id=new(br.from_bus_id), to_bus_id=new(br.to_bus_id))
-            for br in self.branches
-        ]
-        self.generators[:] = [replace(g, bus_id=new(g.bus_id)) for g in self.generators]
-        self.loads[:] = [replace(load, bus_id=new(load.bus_id)) for load in self.loads]
-        self.shunts[:] = [replace(shunt, bus_id=new(shunt.bus_id)) for shunt in self.shunts]
-        self.generator_costs[:] = [
-            replace(cost, generator_id=new(cost.generator_id)) for cost in self.generator_costs
-        ]
+        for name in _ELEMENT_FIELDS[1:]:
+            self._set_elements(
+                name,
+                (
+                    replace(e, **{f: new(getattr(e, f)) for f in _reference_fields(e)})
+                    for e in getattr(self, name)
+                ),
+            )
         for diagram in (self.diagram_schematic, self.diagram_geographic):
             if diagram is None:
                 continue
@@ -984,7 +1116,7 @@ class System:
                 unverified += 1
             rate = next(table[f] for f in floors if v >= f)
             rated[id(branch)] = replace(branch, rate_a=rate, rate_b=rate * 1.1, rate_c=rate * 1.2)
-        self.branches[:] = [rated.get(id(branch), branch) for branch in self.branches]
+        self._set_elements("branches", (rated.get(id(b), b) for b in self.branches))
         assigned = len(rated)
 
         if assigned:
@@ -1033,11 +1165,15 @@ class System:
                 "reactance makes the machine an infinite source."
             )
 
-        assigned = 0
-        for i, gen in enumerate(self.generators):
-            if overwrite or gen.xdpp_pu is None:
-                self.generators[i] = replace(gen, xdpp_pu=xdpp_pu)
-                assigned += 1
+        targets = [overwrite or gen.xdpp_pu is None for gen in self.generators]
+        assigned = sum(targets)
+        self._set_elements(
+            "generators",
+            (
+                replace(gen, xdpp_pu=xdpp_pu) if target else gen
+                for gen, target in zip(self.generators, targets, strict=True)
+            ),
+        )
 
         if assigned:
             self._record_assumption(
@@ -1315,22 +1451,14 @@ class System:
                 mapping[old] = new
             return new
 
-        self.buses[:] = [
-            replace(bus, id=rename(bus.id, f"B{i if bus.number is None else bus.number}"))
-            for i, bus in enumerate(self.buses, start=1)
-        ]
-        others: tuple[tuple[str, list[Any]], ...] = (
-            ("BR", self.branches),
-            ("G", self.generators),
-            ("LD", self.loads),
-            ("SH", self.shunts),
-            ("GC", self.generator_costs),
-        )
-        for prefix, elements in others:
-            elements[:] = [
-                replace(element, id=rename(element.id, f"{prefix}{i}"))
-                for i, element in enumerate(elements, start=1)
-            ]
+        prefixes = ("B", "BR", "G", "LD", "SH", "GC")
+        for name, prefix in zip(_ELEMENT_FIELDS, prefixes, strict=True):
+            renamed = []
+            for i, element in enumerate(getattr(self, name), start=1):
+                number = getattr(element, "number", None)  # buses only
+                key = i if number is None else number
+                renamed.append(replace(element, id=rename(element.id, f"{prefix}{key}")))
+            self._set_elements(name, renamed)
         self._change_references(mapping)
         return mapping
 

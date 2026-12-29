@@ -6,7 +6,9 @@ the unified string-identifier scheme (system-wide unique ids, GeneratorCost
 references, case_time format).
 """
 
-from dataclasses import FrozenInstanceError
+import pickle
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
@@ -203,6 +205,90 @@ class TestElementsAreFrozen:
             setattr(element, field, 1)
 
 
+class TestElementListsAreFixed:
+    """Appending or assigning would skip the checks on ids and references."""
+
+    @pytest.mark.parametrize(
+        "name", ["buses", "branches", "generators", "loads", "shunts", "generator_costs"]
+    )
+    def test_no_way_around_the_methods(self, small_system: System, name: str) -> None:
+        elements = getattr(small_system, name)
+        with pytest.raises(AttributeError):
+            elements.append(elements)
+        with pytest.raises(AttributeError, match=f"System.{name} cannot be assigned to"):
+            setattr(small_system, name, [])
+        assert getattr(small_system, name) is elements
+
+    def test_the_list_passed_in_is_copied(self) -> None:
+        buses = [Bus("B1", bus_type=3)]
+        system = System(buses=buses)
+        buses.append(Bus("B1", bus_type=1))
+        assert system.num_buses == 1
+
+    def test_replace_makes_a_new_system(self, small_system: System) -> None:
+        new = replace(small_system, loads=[])
+        assert new.num_loads == 0
+        assert small_system.num_loads == 1
+
+    def test_copies_can_be_changed_separately(self, small_system: System) -> None:
+        for other in (deepcopy(small_system), pickle.loads(pickle.dumps(small_system))):
+            other.update("LD1", p_load=0.5)
+            other.add_bus(Bus("B3", bus_type=1))
+            assert small_system.loads[0].p_load == 0.8
+            assert small_system.num_buses == 2
+
+
+class TestAddGeneratorCost:
+    """Tests for System.add_generator_cost()."""
+
+    def test_added(self, small_system: System) -> None:
+        cost = GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[1.0])
+        small_system.add_generator_cost(cost)
+        assert small_system.generator_costs == (cost,)
+
+    @pytest.mark.parametrize(
+        ("id_", "generator_id", "message"),
+        [("GC1", "G9", "Generator 'G9' not found"), ("LD1", "G1", "'LD1' already exists")],
+    )
+    def test_refused(self, small_system: System, id_: str, generator_id: str, message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            small_system.add_generator_cost(GeneratorCost(id_, generator_id=generator_id, model=2))
+        assert small_system.generator_costs == ()
+
+
+class TestRemove:
+    """Tests for System.remove()."""
+
+    def test_removes_and_returns_the_element(self, small_system: System) -> None:
+        load = small_system.loads[0]
+        assert small_system.remove("LD1") == (load,)
+        assert small_system.loads == ()
+
+    def test_nothing_is_removed_while_something_refers_to_it(self, small_system: System) -> None:
+        before = list(small_system.elements())
+        with pytest.raises(UpdateError) as caught:
+            small_system.remove("B2", "B9")
+        assert len(caught.value.errors) == 3
+        assert "No element with id 'B9'" in caught.value.errors[0]
+        assert caught.value.errors[1].startswith("Branch BR1 refers to 'B2'")
+        assert caught.value.errors[2].startswith("Load LD1 refers to 'B2'")
+        assert list(small_system.elements()) == before
+
+    def test_a_bus_goes_together_with_what_is_connected(self, small_system: System) -> None:
+        small_system.diagram_schematic = DiagramData(
+            bus_positions={"B1": BusPosition(x=0, y=0), "B2": BusPosition(x=1, y=0)},
+            branch_routes={"BR1": BranchRoute()},
+            labels=[DiagramLabel(element_type="bus", element_id="B2", text_type="name")],
+        )
+        removed = small_system.remove("B2", "BR1", "LD1")
+        assert [element.id for element in removed] == ["B2", "BR1", "LD1"]
+        assert [element.id for element in small_system.elements()] == ["B1", "G1"]
+        assert list(small_system.diagram_schematic.bus_positions) == ["B1"]
+        assert small_system.diagram_schematic.branch_routes == {}
+        assert small_system.diagram_schematic.labels == []
+        assert small_system.validate() == []
+
+
 class TestUpdate:
     """Tests for System.update()."""
 
@@ -228,8 +314,8 @@ class TestUpdate:
     def test_works_for_every_element_type(
         self, small_system: System, element_id: str, changes: dict[str, object]
     ) -> None:
-        small_system.shunts.append(Shunt("SH1", bus_id="B2", b_pu=0.1))
-        small_system.generator_costs.append(
+        small_system.add_shunt(Shunt("SH1", bus_id="B2", b_pu=0.1))
+        small_system.add_generator_cost(
             GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
         )
         small_system.update(element_id, **changes)
@@ -256,15 +342,16 @@ class TestUpdate:
         assert list(small_system.elements()) == before
 
     def test_unknown_generator_reference_is_refused(self, small_system: System) -> None:
-        small_system.generator_costs.append(
+        small_system.add_generator_cost(
             GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
         )
         with pytest.raises(ValueError, match="generator_id 'G9' not in system"):
             small_system.update("GC1", generator_id="G9")
 
     def test_a_duplicate_id_is_refused(self, small_system: System) -> None:
-        """Appending to a list can still make one; changing either would be a guess."""
-        small_system.generators.append(Generator("LD1", bus_id="B1", p_gen=0.1))
+        """A system built from lists can hold one; changing either would be a guess."""
+        double = Generator("LD1", bus_id="B1", p_gen=0.1)
+        small_system = replace(small_system, generators=[*small_system.generators, double])
         with pytest.raises(ValueError, match="'LD1' is used by Generator and Load"):
             small_system.update("LD1", status=0)
 
@@ -313,7 +400,8 @@ class TestUpdateMany:
 
     def test_the_message_stays_short(self, small_system: System) -> None:
         """One wrong name in a comprehension repeats for every element."""
-        small_system.loads = [Load(f"LD{n}", bus_id="B1", p_load=0.1) for n in range(1, 1001)]
+        loads = [Load(f"LD{n}", bus_id="B1", p_load=0.1) for n in range(1, 1001)]
+        small_system = replace(small_system, loads=loads)
         with pytest.raises(UpdateError) as caught:
             small_system.update_many({load.id: {"status": 7} for load in small_system.loads})
         assert len(caught.value.errors) == 1000
@@ -332,8 +420,8 @@ class TestChangeId:
 
     @pytest.fixture
     def system(self, small_system: System) -> System:
-        small_system.shunts.append(Shunt("SH1", bus_id="B2", b_pu=0.1))
-        small_system.generator_costs.append(
+        small_system.add_shunt(Shunt("SH1", bus_id="B2", b_pu=0.1))
+        small_system.add_generator_cost(
             GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
         )
         small_system.diagram_schematic = DiagramData(
@@ -410,8 +498,8 @@ class TestSystemValidation:
 
     def test_validate_duplicate_bus(self, ieee14_system: System) -> None:
         """Duplicate bus id is detected."""
-        ieee14_system.buses.append(Bus("B1", bus_type=1))
-        errors = ieee14_system.validate()
+        broken = replace(ieee14_system, buses=[*ieee14_system.buses, Bus("B1", bus_type=1)])
+        errors = broken.validate()
         assert any("Duplicate id 'B1'" in e for e in errors)
 
     def test_validate_duplicate_id_across_element_types(self) -> None:
@@ -441,26 +529,36 @@ class TestSystemValidation:
 
     def test_validate_dangling_branch(self, ieee14_system: System) -> None:
         """Branch referencing non-existent bus is detected."""
-        ieee14_system.branches.append(Branch("BR99", "B1", "B99", r_pu=0.01, x_pu=0.05))
-        errors = ieee14_system.validate()
+        broken = replace(
+            ieee14_system,
+            branches=[*ieee14_system.branches, Branch("BR99", "B1", "B99", r_pu=0.01, x_pu=0.05)],
+        )
+        errors = broken.validate()
         assert any("to_bus_id 'B99' not in system" in e for e in errors)
 
     def test_validate_dangling_generator(self, ieee14_system: System) -> None:
         """Generator at non-existent bus is detected."""
-        ieee14_system.generators.append(Generator("G99", bus_id="B99", p_gen=0.5))
-        errors = ieee14_system.validate()
+        broken = replace(
+            ieee14_system,
+            generators=[*ieee14_system.generators, Generator("G99", bus_id="B99", p_gen=0.5)],
+        )
+        errors = broken.validate()
         assert any("bus_id 'B99' not in system" in e for e in errors)
 
     def test_validate_dangling_load(self, ieee14_system: System) -> None:
         """Load at non-existent bus is detected."""
-        ieee14_system.loads.append(Load("LD99", bus_id="B99", p_load=0.3))
-        errors = ieee14_system.validate()
+        broken = replace(
+            ieee14_system, loads=[*ieee14_system.loads, Load("LD99", bus_id="B99", p_load=0.3)]
+        )
+        errors = broken.validate()
         assert any("Load LD99" in e and "'B99'" in e for e in errors)
 
     def test_validate_dangling_shunt(self, ieee14_system: System) -> None:
         """Shunt at non-existent bus is detected."""
-        ieee14_system.shunts.append(Shunt("SH99", bus_id="B99", b_pu=0.05))
-        errors = ieee14_system.validate()
+        broken = replace(
+            ieee14_system, shunts=[*ieee14_system.shunts, Shunt("SH99", bus_id="B99", b_pu=0.05)]
+        )
+        errors = broken.validate()
         assert any("Shunt SH99" in e and "'B99'" in e for e in errors)
 
     def test_validate_dangling_generator_cost(self) -> None:
