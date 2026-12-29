@@ -214,9 +214,11 @@ Apart from duplicate ids, which are refused at once, a mistake is a warning when
 
 ```python
 system = System.from_raw("ieee14.raw")  # warns about clear mistakes
-# ... change the system ...
+system.update("LD1", p_load=0.5)        # change an element by its id
 errors = system.validate()  # [] when nothing is wrong
 ```
+
+Elements cannot be assigned to: `load.p_load = 0.5` raises. `System.update(id, **fields)` works for every element type, because ids are unique across the system. It checks the new values as if the element were newly made, and changes nothing if one is wrong. Lists such as `system.loads` can still be edited directly; `add_load()` and the other `add_*` methods check the id and the bus first, and `validate()` finds what was missed.
 
 psforge-grid checks only what is wrong in any system. What one kind of analysis needs belongs to the package that runs it: psforge-flow checks for a slack bus, and psforge-fault does not need one. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate.
 

@@ -283,8 +283,8 @@ class TestScenarioSet:
         assert result["base"].branches[0].status == 1
         # s1 modified
         assert result["s1"].branches[0].status == 0
-        # Mutating result doesn't affect original
-        result["base"].branches[0].status = 99
+        # Changing a result doesn't affect the original
+        result["base"].update(result["base"].branches[0].id, status=0)
         assert simple_system.branches[0].status == 1
 
     def test_scenario_names_property(self, simple_system: System) -> None:

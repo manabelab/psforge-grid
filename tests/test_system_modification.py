@@ -6,6 +6,8 @@ the unified string-identifier scheme (system-wide unique ids, GeneratorCost
 references, case_time format).
 """
 
+from dataclasses import FrozenInstanceError
+
 import pytest
 
 from psforge_grid.models.branch import Branch
@@ -180,6 +182,91 @@ class TestAddLoad:
             small_system.add_load(load)
 
 
+class TestElementsAreFrozen:
+    """A direct assignment would skip the element's checks."""
+
+    @pytest.mark.parametrize(
+        ("element", "field"),
+        [
+            (Bus("B1", bus_type=1), "bus_type"),
+            (Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1), "status"),
+            (Generator("G1", bus_id="B1", p_gen=1.0), "status"),
+            (Load("LD1", bus_id="B1", p_load=1.0), "status"),
+            (Shunt("SH1", bus_id="B1"), "status"),
+            (GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[1.0]), "model"),
+        ],
+    )
+    def test_assignment_raises(self, element: object, field: str) -> None:
+        with pytest.raises(FrozenInstanceError):
+            setattr(element, field, 1)
+
+
+class TestUpdate:
+    """Tests for System.update()."""
+
+    def test_replaces_the_element_in_place(self, small_system: System) -> None:
+        small_system.add_load(Load("LD2", bus_id="B1", p_load=0.3))
+        before = small_system.loads[0]
+        after = small_system.update("LD1", p_load=0.5)
+        assert small_system.loads[0] is after
+        assert (after.p_load, after.q_load, after.bus_id) == (0.5, 0.2, "B2")
+        assert [load.id for load in small_system.loads] == ["LD1", "LD2"]
+        assert before.p_load == 0.8
+
+    @pytest.mark.parametrize(
+        ("element_id", "changes"),
+        [
+            ("B2", {"base_kv": 66.0}),
+            ("BR1", {"x_pu": 0.2, "status": 0}),
+            ("G1", {"p_gen": 0.4}),
+            ("SH1", {"b_pu": 0.3}),
+            ("GC1", {"coefficients": [0.0, 5.0]}),
+        ],
+    )
+    def test_works_for_every_element_type(
+        self, small_system: System, element_id: str, changes: dict[str, object]
+    ) -> None:
+        small_system.shunts.append(Shunt("SH1", bus_id="B2", b_pu=0.1))
+        small_system.generator_costs.append(
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
+        )
+        small_system.update(element_id, **changes)
+        element = small_system.get_element(element_id)
+        assert {name: getattr(element, name) for name in changes} == changes
+
+    @pytest.mark.parametrize(
+        ("element_id", "changes", "message"),
+        [
+            ("LD9", {"p_load": 0.5}, "No element with id 'LD9'"),
+            ("LD1", {"p_laod": 0.5}, "Load LD1: no such field: p_laod.*p_load"),
+            ("LD1", {"id": "LD2"}, "cannot change an id"),
+            ("BR1", {"status": 7}, "status"),
+            ("LD1", {"bus_id": "B9"}, "Bus 'B9' not found"),
+            ("BR1", {"to_bus_id": "B9"}, "Bus 'B9' not found"),
+        ],
+    )
+    def test_a_wrong_request_changes_nothing(
+        self, small_system: System, element_id: str, changes: dict[str, object], message: str
+    ) -> None:
+        before = list(small_system.elements())
+        with pytest.raises(ValueError, match=message):
+            small_system.update(element_id, **changes)
+        assert list(small_system.elements()) == before
+
+    def test_unknown_generator_reference_is_refused(self, small_system: System) -> None:
+        small_system.generator_costs.append(
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
+        )
+        with pytest.raises(ValueError, match="Generator 'G9' not found"):
+            small_system.update("GC1", generator_id="G9")
+
+    def test_a_duplicate_id_is_refused(self, small_system: System) -> None:
+        """Appending to a list can still make one; changing either would be a guess."""
+        small_system.generators.append(Generator("LD1", bus_id="B1", p_gen=0.1))
+        with pytest.raises(ValueError, match="'LD1' is used by Generator and Load"):
+            small_system.update("LD1", status=0)
+
+
 class TestSystemValidation:
     """Tests for System.validate()."""
 
@@ -228,11 +315,11 @@ class TestSystemValidation:
     def test_validate_invalid_id_syntax(self) -> None:
         """An id violating [A-Za-z0-9_]+ is caught by validate().
 
-        Construction rejects such ids, so this simulates data loaded around
-        __post_init__ (e.g. hand-edited JSON) by mutating the field afterward.
+        Construction rejects such ids and fields cannot be assigned, so this
+        goes around both, as unpickling would.
         """
         bus = Bus("B1", bus_type=3)
-        bus.id = "B 1"  # bypass __post_init__, as hand-edited data would
+        object.__setattr__(bus, "id", "B 1")
         system = System(buses=[bus])
         errors = system.validate()
         assert any("Bus id 'B 1' is invalid" in e for e in errors)

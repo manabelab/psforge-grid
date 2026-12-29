@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from psforge_grid.models import _system_checks, _system_text
 from psforge_grid.models.branch import Branch
@@ -534,6 +534,89 @@ class System:
         self._check_bus_exists(load.bus_id)
         self.loads.append(load)
 
+    def update(self, element_id: str, /, **changes: Any) -> Element:
+        """Change fields of one element, found by its id.
+
+        Elements cannot be assigned to directly: ``load.p_load = 0.5`` raises.
+        This builds a new element from the old one and puts it in the same
+        place, so the element's own checks run on the new values. One method
+        serves every element type because ids are unique across all of them.
+
+        Nothing is changed if any check fails. An element fetched earlier keeps
+        its old values; use the returned one.
+
+        Args:
+            element_id: Id of the element to change.
+            **changes: New values by field name. ``id`` cannot be changed here,
+                because other elements refer to it (see :meth:`assign_ids`).
+
+        Returns:
+            The new element.
+
+        Raises:
+            ValueError: If no element or more than one has this id, if the
+                element has no such field, if the element rejects a value, or if
+                a bus or generator reference names something not in the system.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)], loads=[Load("LD1", bus_id="B1", p_load=0.3)]
+            ... )
+            >>> system.update("LD1", p_load=0.5, q_load=0.1).p_load
+            0.5
+            >>> system.get_element("LD1").q_load
+            0.1
+        """
+        lists: tuple[list[Any], ...] = (
+            self.buses,
+            self.branches,
+            self.generators,
+            self.loads,
+            self.shunts,
+            self.generator_costs,
+        )
+        found = [
+            (elements, i)
+            for elements in lists
+            for i, element in enumerate(elements)
+            if element.id == element_id
+        ]
+        if not found:
+            raise ValueError(f"No element with id {element_id!r} in this system.")
+        if len(found) > 1:
+            kinds = " and ".join(type(elements[i]).__name__ for elements, i in found)
+            raise ValueError(
+                f"Id {element_id!r} is used by {kinds}, so it is not clear which one to "
+                "change. Give each its own id first."
+            )
+        elements, position = found[0]
+        old: Element = elements[position]
+        kind = type(old).__name__
+
+        if "id" in changes:
+            raise ValueError(
+                f"{kind} {element_id}: update() cannot change an id, because other "
+                "elements refer to it. assign_ids() renumbers all ids consistently."
+            )
+        known = [f.name for f in fields(old) if f.name != "id"]
+        unknown = [name for name in changes if name not in known]
+        if unknown:
+            raise ValueError(
+                f"{kind} {element_id}: no such field: {', '.join(unknown)}. "
+                f"Fields of {kind}: {', '.join(known)}"
+            )
+        for name in changes.keys() & {"bus_id", "from_bus_id", "to_bus_id"}:
+            self._check_bus_exists(changes[name])
+        if "generator_id" in changes and not any(
+            gen.id == changes["generator_id"] for gen in self.generators
+        ):
+            raise ValueError(f"Generator {changes['generator_id']!r} not found in system.")
+
+        new: Element = replace(old, **changes)
+        elements[position] = new
+        return new
+
     # =========================================================================
     # Validation
     # =========================================================================
@@ -542,8 +625,8 @@ class System:
         """Check for clear mistakes in the system data.
 
         Checks structural integrity of the system data:
-        - Element id syntax ([A-Za-z0-9_]+; catches data loaded around
-          __post_init__, e.g. hand-edited JSON)
+        - Element id syntax ([A-Za-z0-9_]+; catches elements made around
+          __post_init__, e.g. by unpickling)
         - Duplicate ids across ALL element types (system-wide uniqueness)
         - Branch bus references (from_bus_id, to_bus_id)
         - Generator, load, and shunt bus references
@@ -730,8 +813,8 @@ class System:
                 f"buses first."
             )
 
-        assigned = 0
         unverified = 0
+        rated: dict[int, Branch] = {}  # keyed by identity: ids may be duplicated
         for branch in targets:
             v = max(kv[branch.from_bus_id], kv[branch.to_bus_id])
             # 1.0 is the field's default, so it may mean 'nobody set this'.
@@ -739,10 +822,9 @@ class System:
             if kv[branch.from_bus_id] == 1.0 or kv[branch.to_bus_id] == 1.0:
                 unverified += 1
             rate = next(table[f] for f in floors if v >= f)
-            branch.rate_a = rate
-            branch.rate_b = rate * 1.1
-            branch.rate_c = rate * 1.2
-            assigned += 1
+            rated[id(branch)] = replace(branch, rate_a=rate, rate_b=rate * 1.1, rate_c=rate * 1.2)
+        self.branches[:] = [rated.get(id(branch), branch) for branch in self.branches]
+        assigned = len(rated)
 
         if assigned:
             note = (
@@ -791,9 +873,9 @@ class System:
             )
 
         assigned = 0
-        for gen in self.generators:
+        for i, gen in enumerate(self.generators):
             if overwrite or gen.xdpp_pu is None:
-                gen.xdpp_pu = xdpp_pu
+                self.generators[i] = replace(gen, xdpp_pu=xdpp_pu)
                 assigned += 1
 
         if assigned:
@@ -1072,38 +1154,49 @@ class System:
                 mapping[old] = new
             return new
 
-        # Buses first: everything else references them.
-        for i, bus in enumerate(self.buses):
-            key = bus.number if bus.number is not None else i + 1
-            bus.id = rename(bus.id, f"B{key}")
+        # Buses first: everything else references them. The lists are changed in
+        # place, so another name for the same list sees the new elements too.
+        self.buses[:] = [
+            replace(bus, id=rename(bus.id, f"B{i if bus.number is None else bus.number}"))
+            for i, bus in enumerate(self.buses, start=1)
+        ]
+        self.branches[:] = [
+            replace(
+                branch,
+                id=rename(branch.id, f"BR{i}"),
+                from_bus_id=mapping.get(branch.from_bus_id, branch.from_bus_id),
+                to_bus_id=mapping.get(branch.to_bus_id, branch.to_bus_id),
+            )
+            for i, branch in enumerate(self.branches, start=1)
+        ]
+        self.generators[:] = [
+            replace(gen, id=rename(gen.id, f"G{i}"), bus_id=mapping.get(gen.bus_id, gen.bus_id))
+            for i, gen in enumerate(self.generators, start=1)
+        ]
+        self.loads[:] = [
+            replace(
+                load, id=rename(load.id, f"LD{i}"), bus_id=mapping.get(load.bus_id, load.bus_id)
+            )
+            for i, load in enumerate(self.loads, start=1)
+        ]
+        self.shunts[:] = [
+            replace(
+                shunt,
+                id=rename(shunt.id, f"SH{i}"),
+                bus_id=mapping.get(shunt.bus_id, shunt.bus_id),
+            )
+            for i, shunt in enumerate(self.shunts, start=1)
+        ]
+        self.generator_costs[:] = [
+            replace(
+                cost,
+                id=rename(cost.id, f"GC{i}"),
+                generator_id=mapping.get(cost.generator_id, cost.generator_id),
+            )
+            for i, cost in enumerate(self.generator_costs, start=1)
+        ]
 
-        for i, branch in enumerate(self.branches):
-            branch.id = rename(branch.id, f"BR{i + 1}")
-
-        for i, gen in enumerate(self.generators):
-            gen.id = rename(gen.id, f"G{i + 1}")
-
-        for i, load in enumerate(self.loads):
-            load.id = rename(load.id, f"LD{i + 1}")
-
-        for i, shunt in enumerate(self.shunts):
-            shunt.id = rename(shunt.id, f"SH{i + 1}")
-
-        for i, cost in enumerate(self.generator_costs):
-            cost.id = rename(cost.id, f"GC{i + 1}")
-
-        # Rewrite references and diagram keys.
-        for branch in self.branches:
-            branch.from_bus_id = mapping.get(branch.from_bus_id, branch.from_bus_id)
-            branch.to_bus_id = mapping.get(branch.to_bus_id, branch.to_bus_id)
-        for gen in self.generators:
-            gen.bus_id = mapping.get(gen.bus_id, gen.bus_id)
-        for load in self.loads:
-            load.bus_id = mapping.get(load.bus_id, load.bus_id)
-        for shunt in self.shunts:
-            shunt.bus_id = mapping.get(shunt.bus_id, shunt.bus_id)
-        for cost in self.generator_costs:
-            cost.generator_id = mapping.get(cost.generator_id, cost.generator_id)
+        # Rewrite diagram keys.
         for diagram in (self.diagram_schematic, self.diagram_geographic):
             if diagram is None:
                 continue

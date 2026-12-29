@@ -33,8 +33,8 @@ from __future__ import annotations
 import math
 import os
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import opendssdirect as dss
 
@@ -49,16 +49,6 @@ from psforge_grid.models.identity import make_unique
 from psforge_grid.models.load import Load
 from psforge_grid.models.shunt import Shunt
 from psforge_grid.models.system import System
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-
-def _assign_order(elements: Sequence[Bus | Branch | Generator | Load | Shunt]) -> None:
-    """Assign sort order 1.0, 2.0, ... in appearance order (one element type)."""
-    for seq, element in enumerate(elements, start=1):
-        element.order = float(seq)
-
 
 #: Why an element is skipped when OpenDSS does not list the bus it names.
 _NO_BUS = "it is connected to a bus that OpenDSS does not list"
@@ -218,13 +208,11 @@ class DSSParser(IParser):
 
         # Set bus types: swing (3), PV (2), PQ (1)
         gen_bus_ids = {g.bus_id for g in generators}
-        for bus in buses:
-            if bus.id == swing_bus_id:
-                bus.bus_type = 3
-            elif bus.id in gen_bus_ids:
-                bus.bus_type = 2
-            else:
-                bus.bus_type = 1
+
+        def bus_type(bus_id: str) -> int:
+            if bus_id == swing_bus_id:
+                return 3
+            return 2 if bus_id in gen_bus_ids else 1
 
         # Assign final unified ids: type prefix + 1-based appearance order
         # within the type (B{n}, BR{n}, G{n}, LD{n}, SH{n}). One `used` set
@@ -236,31 +224,34 @@ class DSSParser(IParser):
             used.add(new_id)
             return new_id
 
-        bus_id_map: dict[str, str] = {}
-        for n, bus in enumerate(buses, start=1):
-            new_id = finalize(f"B{n}")
-            bus_id_map[bus.id] = new_id
-            bus.id = new_id
-        for n, br in enumerate(branches, start=1):
-            br.id = finalize(f"BR{n}")
-            br.from_bus_id = bus_id_map[br.from_bus_id]
-            br.to_bus_id = bus_id_map[br.to_bus_id]
-        for n, g in enumerate(generators, start=1):
-            g.id = finalize(f"G{n}")
-            g.bus_id = bus_id_map[g.bus_id]
-        for n, lo in enumerate(loads, start=1):
-            lo.id = finalize(f"LD{n}")
-            lo.bus_id = bus_id_map[lo.bus_id]
-        for n, sh in enumerate(shunts, start=1):
-            sh.id = finalize(f"SH{n}")
-            sh.bus_id = bus_id_map[sh.bus_id]
-
-        # Assign sort order per element type: 1.0, 2.0, ... in appearance order
-        _assign_order(buses)
-        _assign_order(branches)
-        _assign_order(generators)
-        _assign_order(loads)
-        _assign_order(shunts)
+        # Sort order is the same count: 1.0, 2.0, ... in appearance order.
+        bus_id_map = {bus.id: finalize(f"B{n}") for n, bus in enumerate(buses, start=1)}
+        buses = [
+            replace(bus, id=bus_id_map[bus.id], bus_type=bus_type(bus.id), order=float(n))
+            for n, bus in enumerate(buses, start=1)
+        ]
+        branches = [
+            replace(
+                br,
+                id=finalize(f"BR{n}"),
+                from_bus_id=bus_id_map[br.from_bus_id],
+                to_bus_id=bus_id_map[br.to_bus_id],
+                order=float(n),
+            )
+            for n, br in enumerate(branches, start=1)
+        ]
+        generators = [
+            replace(g, id=finalize(f"G{n}"), bus_id=bus_id_map[g.bus_id], order=float(n))
+            for n, g in enumerate(generators, start=1)
+        ]
+        loads = [
+            replace(lo, id=finalize(f"LD{n}"), bus_id=bus_id_map[lo.bus_id], order=float(n))
+            for n, lo in enumerate(loads, start=1)
+        ]
+        shunts = [
+            replace(sh, id=finalize(f"SH{n}"), bus_id=bus_id_map[sh.bus_id], order=float(n))
+            for n, sh in enumerate(shunts, start=1)
+        ]
 
         builder.record_read(len(buses) + len(branches) + len(generators) + len(loads) + len(shunts))
         system = System(

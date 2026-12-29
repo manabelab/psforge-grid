@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from psforge_grid.models.identity import validate_id
 
 
-@dataclass
+@dataclass(frozen=True)
 class Generator:
     """Generator data class for power generation units.
 

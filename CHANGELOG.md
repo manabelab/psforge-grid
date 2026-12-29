@@ -48,6 +48,8 @@ rewired — and `order` carries the same file position as a float.
   precision (`"2026"`, `"2026-08"`, `"2026-08-20T15:00"`), so a monthly
   snapshot does not need a fabricated day.
 - `System.get_element(id)` — cross-type lookup by unified id.
+- `System.update(id, **fields)` — change an element of any type by its id. The new
+  values are checked, and nothing changes if one is wrong.
 - `System.elements()` — iterate over every element of every type.
 - `System.used_ids()` — every element id in the system.
 - `System.assign_ids()` — opt-in regeneration of all ids by the standard
@@ -83,6 +85,13 @@ rewired — and `order` carries the same file position as a float.
 
 ### Changed
 
+- **Elements are frozen.** Assigning to a field of a `Bus`, `Branch`, `Generator`,
+  `Load`, `Shunt` or `GeneratorCost` raises `dataclasses.FrozenInstanceError`. Use
+  `system.update("LD1", p_load=0.5)`, or `dataclasses.replace()` for an element
+  that is not in a system. An assignment used to skip every check, so `status=7`
+  or a broken id went unnoticed. `assign_ids()`, `assign_default_ratings()` and
+  `assign_default_reactances()` now put new elements in the lists; an element
+  fetched before the call keeps its old values.
 - **A file with a duplicate id, or two buses with the same number, is refused**
   with a `DuplicateIdError` that names both places. References to such an id are
   ambiguous. RAW and MATPOWER used to rename the second bus (`B5_2`) and attach
