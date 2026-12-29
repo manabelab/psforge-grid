@@ -12,6 +12,7 @@ import pytest
 
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
+from psforge_grid.models.errors import UpdateError
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
 from psforge_grid.models.load import Load
@@ -294,6 +295,32 @@ class TestUpdateMany:
         with pytest.raises(ValueError, match=message):
             small_system.update_many({"LD1": {"p_load": 0.5}, **bad, "B2": {"base_kv": 66.0}})
         assert list(small_system.elements()) == before
+
+    def test_every_mistake_is_listed(self, small_system: System) -> None:
+        with pytest.raises(UpdateError) as caught:
+            small_system.update_many(
+                {
+                    "LD9": {"p_load": 0.5},
+                    "BR1": {"to_bus_id": "B9", "status": 7, "x": 1},
+                    "G1": {"p_gen": 0.5},
+                }
+            )
+        errors = caught.value.errors
+        assert len(errors) == 4
+        assert "LD9" in errors[0]
+        assert all(error.startswith("Branch BR1: ") for error in errors[1:])
+
+    def test_the_message_stays_short(self, small_system: System) -> None:
+        """One wrong name in a comprehension repeats for every element."""
+        small_system.loads = [Load(f"LD{n}", bus_id="B1", p_load=0.1) for n in range(1, 1001)]
+        with pytest.raises(UpdateError) as caught:
+            small_system.update_many({load.id: {"status": 7} for load in small_system.loads})
+        assert len(caught.value.errors) == 1000
+        message = str(caught.value)
+        assert message.startswith("1000 mistakes, nothing was changed: Load LD1: ")
+        assert "Load LD3" in message
+        assert "Load LD4" not in message
+        assert "and 997 more" in message
 
     def test_nothing_to_change(self, small_system: System) -> None:
         assert small_system.update_many({}) == {}

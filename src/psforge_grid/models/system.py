@@ -23,6 +23,7 @@ from psforge_grid.models import _system_checks, _system_text
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
 from psforge_grid.models.diagram import DiagramData
+from psforge_grid.models.errors import UpdateError
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
 from psforge_grid.models.load import Load
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
 
 
 def _changed(
-    old: Element, changes: Mapping[str, Any], known_ids: Mapping[str, set[str]]
+    old: Element, changes: Mapping[str, Any], known_ids: Mapping[str, set[str]], errors: list[str]
 ) -> Element:
     """Return a checked copy of ``old`` with the new values, for System.update_many().
 
@@ -45,27 +46,32 @@ def _changed(
         old: Element to start from.
         changes: New values by field name.
         known_ids: For each reference field, the ids it may name.
+        errors: Every mistake found is appended here. If there is one, the
+            returned element must not be used.
     """
-    label = f"{type(old).__name__} {old.id}"
-    if "id" in changes:
-        raise ValueError(
-            f"{label}: update() cannot change an id, because other "
-            "elements refer to it. assign_ids() renumbers all ids consistently."
-        )
+    kind = type(old).__name__
     names = [f.name for f in fields(old) if f.name != "id"]
-    unknown = [name for name in changes if name not in names]
-    if unknown:
-        raise ValueError(
-            f"{label}: no such field: {', '.join(unknown)}. "
-            f"Fields of {type(old).__name__}: {', '.join(names)}"
+    if "id" in changes:
+        errors.append(
+            f"{kind} {old.id}: update() cannot change an id, because other "
+            "elements refer to it. assign_ids() renumbers all ids consistently"
         )
-    for name, ids in known_ids.items():
-        if name in changes and changes[name] not in ids:
-            raise ValueError(f"{label}: {name} {changes[name]!r} not in system")
+    unknown = [name for name in changes if name != "id" and name not in names]
+    if unknown:
+        errors.append(
+            f"{kind} {old.id}: no such field: {', '.join(unknown)}. "
+            f"Fields of {kind}: {', '.join(names)}"
+        )
+    errors += [
+        f"{kind} {old.id}: {name} {changes[name]!r} not in system"
+        for name, ids in known_ids.items()
+        if name in changes and changes[name] not in ids
+    ]
     try:
-        return replace(old, **changes)
-    except ValueError as exc:
-        raise ValueError(f"{label}: {exc}") from exc
+        return replace(old, **{name: changes[name] for name in names if name in changes})
+    except (TypeError, ValueError) as exc:
+        errors.append(f"{kind} {old.id}: {exc}")
+        return old
 
 
 @dataclass(repr=False)
@@ -586,7 +592,7 @@ class System:
             The new element.
 
         Raises:
-            ValueError: If no element or more than one has this id, if the
+            UpdateError: If no element or more than one has this id, if the
                 element has no such field, if the element rejects a value, or if
                 a bus or generator reference names something not in the system.
 
@@ -621,7 +627,9 @@ class System:
             The new elements by id.
 
         Raises:
-            ValueError: As for :meth:`update`. The message names the element.
+            UpdateError: As for :meth:`update`. All changes are checked first:
+                the message shows the first few mistakes, and ``errors`` lists
+                every one. It is a ``ValueError``.
 
         Example:
             >>> from psforge_grid.models import System, Bus, Load, Generator
@@ -636,7 +644,8 @@ class System:
 
             One change for every element that matches a condition:
 
-            >>> new = system.update_many({load.id: {"status": 0} for load in system.loads if load.p_load > 0.4})
+            >>> large = [load for load in system.loads if load.p_load > 0.4]
+            >>> new = system.update_many({load.id: {"status": 0} for load in large})
         """
         lists: tuple[list[Any], ...] = (
             self.buses,
@@ -659,18 +668,22 @@ class System:
             "generator_id": {gen.id for gen in self.generators},
         }
 
+        errors: list[str] = []
         new: dict[str, Element] = {}
         for id_, found in places.items():
             if not found:
-                raise ValueError(f"No element with id {id_!r} in this system.")
-            if len(found) > 1:
+                errors.append(f"No element with id {id_!r} in this system")
+            elif len(found) > 1:
                 kinds = " and ".join(type(elements[i]).__name__ for elements, i in found)
-                raise ValueError(
+                errors.append(
                     f"Id {id_!r} is used by {kinds}, so it is not clear which one to "
-                    "change. Give each its own id first."
+                    "change. Give each its own id first"
                 )
-            elements, position = found[0]
-            new[id_] = _changed(elements[position], changes[id_], known_ids)
+            else:
+                elements, position = found[0]
+                new[id_] = _changed(elements[position], changes[id_], known_ids, errors)
+        if errors:
+            raise UpdateError(errors)
 
         for id_, element in new.items():
             elements, position = places[id_][0]
