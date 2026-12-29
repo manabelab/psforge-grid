@@ -53,7 +53,7 @@ def _dataclass_to_dict(obj: Any, *, omit_none: bool = True) -> dict[str, Any]:
         value = getattr(obj, f.name)
         if omit_none and value is None:
             continue
-        if omit_none and f.name == "tags" and value == []:
+        if omit_none and f.name == "tags" and not value:
             continue
         result[f.name] = value
     return result

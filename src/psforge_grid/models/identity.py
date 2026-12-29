@@ -23,6 +23,7 @@ Tag convention:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_]+\Z")
 """Allowed identifier syntax: ASCII letters, digits and underscore, non-empty."""
@@ -53,6 +54,31 @@ def validate_id(id_: str, owner: str) -> None:
             f"Invalid {owner} id: {id_!r}. Identifiers must match [A-Za-z0-9_]+ "
             "(ASCII letters, digits, underscore; e.g. 'B1', 'BR1')."
         )
+
+
+def freeze_sequence(element: object, name: str) -> None:
+    """Turn a list-valued field of a frozen element into a tuple.
+
+    ``frozen=True`` stops a new list from being assigned, but not a change to
+    the list that is there. Called from ``__post_init__``, this also detaches
+    the element from the list the caller passed in.
+
+    Args:
+        element: Element being initialised.
+        name: Field to convert.
+
+    Raises:
+        ValueError: If the value is a single string, or is not a sequence.
+
+    Example:
+        >>> from psforge_grid.models import Load
+        >>> Load("LD1", bus_id="B1", p_load=0.1, tags=["area:west"]).tags
+        ('area:west',)
+    """
+    value = getattr(element, name)
+    if isinstance(value, str) or not isinstance(value, Iterable):
+        raise ValueError(f"Invalid {name}: {value!r}. Must be a list, e.g. ['a', 'b'].")
+    object.__setattr__(element, name, tuple(value))
 
 
 def sanitize_id(raw: str) -> str:

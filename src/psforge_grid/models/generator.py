@@ -6,9 +6,10 @@ This module defines the Generator class representing power generation units.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from psforge_grid.models.identity import validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ class Generator:
     xneut: float | None = None
     order: float | None = None
     name: str | None = None
-    tags: list[str] = field(default_factory=list)
+    tags: Sequence[str] = ()
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -127,6 +128,7 @@ class Generator:
                 status is not 0 or 1.
         """
         validate_id(self.id, "Generator")
+        freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(
                 f"Invalid status: {self.status}. Must be 0 (out-of-service) or 1 (in-service)."

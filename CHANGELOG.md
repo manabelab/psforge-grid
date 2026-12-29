@@ -53,6 +53,7 @@ rewired — and `order` carries the same file position as a float.
 - `System.update_many({id: {field: value}})` — the same for several elements, of
   any mix of types. One mistake leaves the whole system as it was.
   Both raise `UpdateError`, a `ValueError` whose `errors` lists every mistake.
+- `System.change_id(old, new)` — change one id and every reference to it.
 - `System.elements()` — iterate over every element of every type.
 - `System.used_ids()` — every element id in the system.
 - `System.assign_ids()` — opt-in regeneration of all ids by the standard
@@ -95,6 +96,9 @@ rewired — and `order` carries the same file position as a float.
   or a broken id went unnoticed. `assign_ids()`, `assign_default_ratings()` and
   `assign_default_reactances()` now put new elements in the lists; an element
   fetched before the call keeps its old values.
+- `tags` of an element and `GeneratorCost.coefficients` are stored as tuples, so
+  their contents cannot be changed in place either. Lists are still accepted.
+  Compare with a tuple: `load.tags == ("area:west",)`.
 - **A file with a duplicate id, or two buses with the same number, is refused**
   with a `DuplicateIdError` that names both places. References to such an id are
   ambiguous. RAW and MATPOWER used to rename the second bus (`B5_2`) and attach

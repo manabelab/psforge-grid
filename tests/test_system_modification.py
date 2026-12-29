@@ -12,6 +12,7 @@ import pytest
 
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
+from psforge_grid.models.diagram import BranchRoute, BusPosition, DiagramData, DiagramLabel
 from psforge_grid.models.errors import UpdateError
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
@@ -221,7 +222,7 @@ class TestUpdate:
             ("BR1", {"x_pu": 0.2, "status": 0}),
             ("G1", {"p_gen": 0.4}),
             ("SH1", {"b_pu": 0.3}),
-            ("GC1", {"coefficients": [0.0, 5.0]}),
+            ("GC1", {"coefficients": (0.0, 5.0)}),
         ],
     )
     def test_works_for_every_element_type(
@@ -324,6 +325,61 @@ class TestUpdateMany:
 
     def test_nothing_to_change(self, small_system: System) -> None:
         assert small_system.update_many({}) == {}
+
+
+class TestChangeId:
+    """Tests for System.change_id()."""
+
+    @pytest.fixture
+    def system(self, small_system: System) -> System:
+        small_system.shunts.append(Shunt("SH1", bus_id="B2", b_pu=0.1))
+        small_system.generator_costs.append(
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
+        )
+        small_system.diagram_schematic = DiagramData(
+            bus_positions={"B1": BusPosition(x=0, y=0), "B2": BusPosition(x=1, y=0)},
+            branch_routes={"BR1": BranchRoute()},
+            labels=[DiagramLabel(element_type="bus", element_id="B2", text_type="name")],
+        )
+        return small_system
+
+    def test_every_reference_to_a_bus_follows(self, system: System) -> None:
+        new = system.change_id("B2", "Sapporo")
+        assert system.buses[1] is new
+        assert new.id == "Sapporo"
+        assert system.branches[0].to_bus_id == "Sapporo"
+        assert system.branches[0].from_bus_id == "B1"
+        assert system.loads[0].bus_id == "Sapporo"
+        assert system.shunts[0].bus_id == "Sapporo"
+        assert system.diagram_schematic is not None
+        assert list(system.diagram_schematic.bus_positions) == ["B1", "Sapporo"]
+        assert system.diagram_schematic.labels[0].element_id == "Sapporo"
+        assert system.validate() == []
+
+    def test_generator_and_branch_references_follow(self, system: System) -> None:
+        system.change_id("G1", "Unit_1")
+        system.change_id("BR1", "Line_1")
+        assert system.generator_costs[0].generator_id == "Unit_1"
+        assert system.diagram_schematic is not None
+        assert list(system.diagram_schematic.branch_routes) == ["Line_1"]
+        assert [e.id for e in system.elements()][:3] == ["B1", "B2", "Line_1"]
+        assert system.validate() == []
+
+    @pytest.mark.parametrize(
+        ("old", "new", "message"),
+        [
+            ("B9", "B10", "No element with id 'B9'"),
+            ("B2", "G1", "Bus B2: id 'G1' is already in use"),
+            ("B2", "B-2", "Bus B2: Invalid Bus id"),
+        ],
+    )
+    def test_a_wrong_request_changes_nothing(
+        self, system: System, old: str, new: str, message: str
+    ) -> None:
+        before = list(system.elements())
+        with pytest.raises(UpdateError, match=message):
+            system.change_id(old, new)
+        assert list(system.elements()) == before
 
 
 class TestSystemValidation:

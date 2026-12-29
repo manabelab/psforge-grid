@@ -6,9 +6,10 @@ This module defines the Branch class representing transmission lines and transfo
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from psforge_grid.models.identity import validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id
 
 
 @dataclass(frozen=True)
@@ -140,7 +141,7 @@ class Branch:
     tap_min: float | None = None
     order: float | None = None
     name: str | None = None
-    tags: list[str] = field(default_factory=list)
+    tags: Sequence[str] = ()
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -151,6 +152,7 @@ class Branch:
                 status is not 0 or 1, or if tap_ratio is zero.
         """
         validate_id(self.id, "Branch")
+        freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(
                 f"Invalid status: {self.status}. Must be 0 (out-of-service) or 1 (in-service)."
