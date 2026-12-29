@@ -8,6 +8,7 @@ plus a sequence number, unique across all element types of one System.
 
 from __future__ import annotations
 
+from psforge_grid.io.errors import DuplicateIdError
 from psforge_grid.models.identity import make_unique, sanitize_id
 
 
@@ -17,6 +18,9 @@ class IdPool:
     Every element type draws from the same pool, because ids must be unique
     across the whole System. ``bus_map`` turns a source bus number into the
     generated ``Bus.id`` for element references.
+
+    Args:
+        filepath: File being read, named in the error for a duplicate bus number.
 
     Example:
         >>> from psforge_grid.io._id_pool import IdPool
@@ -28,9 +32,11 @@ class IdPool:
         ('B1', 'B99')
     """
 
-    def __init__(self) -> None:
+    def __init__(self, filepath: str | None = None) -> None:
         self.used: set[str] = set()
         self.bus_map: dict[int, str] = {}
+        self._filepath = filepath
+        self._bus_lines: dict[int, int] = {}
 
     def take(self, candidate: str) -> str:
         """Reserve ``candidate`` (or a ``_2``-suffixed variant) and return it.
@@ -48,20 +54,31 @@ class IdPool:
         self.used.add(id_)
         return id_
 
-    def add_bus(self, number: int) -> str:
+    def add_bus(self, number: int, line_no: int) -> str:
         """Reserve the id ``B{number}`` for a bus and record it in ``bus_map``.
-
-        If a bus number is (invalidly) duplicated, the second bus still gets
-        a distinct id (``B5_2``), and references keep pointing at the first.
 
         Args:
             number: Source bus number.
+            line_no: 1-based line number of the bus record.
 
         Returns:
             The generated ``Bus.id``.
+
+        Raises:
+            DuplicateIdError: If an earlier record has the same number. Loads
+                and branches name buses by number only, so there is no telling
+                which of the two they mean.
         """
+        if number in self.bus_map:
+            raise DuplicateIdError(
+                f"bus number {number} is used by two bus records, "
+                f"on lines {self._bus_lines[number]} and {line_no}",
+                filepath=self._filepath,
+                line_no=line_no,
+            )
         bus_id = self.take(f"B{number}")
-        self.bus_map.setdefault(number, bus_id)
+        self.bus_map[number] = bus_id
+        self._bus_lines[number] = line_no
         return bus_id
 
     def bus_ref(self, number: int) -> str:

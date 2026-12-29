@@ -191,7 +191,7 @@ def _parse_matpower_impl(filepath: str | Path, *, strict: bool = False) -> Syste
 
     # One id pool for the whole parse: unified ids are unique across all
     # element types combined.
-    ids = IdPool()
+    ids = IdPool(str(filepath))
 
     # Parse bus section (also produces loads and shunts)
     buses: list[Bus] = []
@@ -399,7 +399,7 @@ def _parse_bus_section(
         v_max = float(row[11])
         v_min = float(row[12])
 
-        bus_id = ids.add_bus(number)
+        bus_id = ids.add_bus(number, line_no)
         bus = Bus(
             bus_id,
             bus_type=bus_type,

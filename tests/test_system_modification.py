@@ -193,21 +193,12 @@ class TestSystemValidation:
         errors = small_system.validate()
         assert errors == []
 
-    def test_validate_missing_slack(self) -> None:
-        """System without slack bus is detected."""
+    def test_validate_does_not_ask_for_a_slack_bus(self) -> None:
+        """Only a power flow needs one. The detailed screening mentions it as a warning."""
         system = System(buses=[Bus("B1", bus_type=1)])
-        assert system.validate() == ["No slack bus (bus_type=3) found"]
-
-    def test_validate_missing_slack_can_be_allowed(self) -> None:
-        """A short-circuit study needs no slack bus, so it can turn the check off."""
-        system = System(buses=[Bus("B1", bus_type=1)])
-        assert system.validate(require_slack=False) == []
-
-    def test_validate_without_slack_check_still_finds_other_errors(self) -> None:
-        """require_slack=False turns off nothing else."""
-        system = System(buses=[Bus("B1", bus_type=1)], loads=[Load("L1", "B9", p_load=0.1)])
-        errors = system.validate(require_slack=False)
-        assert errors == ["Load L1: bus_id 'B9' not in system"]
+        assert system.validate() == []
+        slack = [i for i in system.validate_detailed() if "slack" in i["message"]]
+        assert [i["level"] for i in slack] == ["warning"]
 
     def test_validate_detailed_reports_structural_errors(self) -> None:
         """validate_detailed() includes what validate() finds, as errors."""
@@ -318,12 +309,12 @@ class TestSystemValidation:
     def test_validate_multiple_errors(self) -> None:
         """Multiple validation errors are all reported."""
         system = System(
-            buses=[Bus("B1", bus_type=1)],  # no slack
+            buses=[Bus("B1", bus_type=1)],
             branches=[Branch("BR99", "B1", "B99", r_pu=0.01, x_pu=0.05)],  # dangling
             generators=[Generator("G88", bus_id="B88", p_gen=0.5)],  # dangling
         )
         errors = system.validate()
-        assert len(errors) == 3  # slack + branch to_bus + generator bus
+        assert len(errors) == 2  # branch to_bus + generator bus
 
 
 class TestGridAccessWorkflow:

@@ -76,6 +76,16 @@ class UnsupportedVersionError(ParseError):
     """
 
 
+class DuplicateIdError(ParseError):
+    """Two elements of the file claim the same id, or two buses the same number.
+
+    Raised even when not strict. Every reference to that id is ambiguous, so
+    there is no System to return that says what the file meant: attaching the
+    references to one of the two, or renaming one, would be a guess. The file
+    itself has to be corrected.
+    """
+
+
 class MalformedRecordError(ParseError):
     """A record does not match the layout its format requires.
 

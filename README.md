@@ -203,12 +203,13 @@ systems = ScenarioSet.from_json("contingencies.psfg.json").resolve()
 
 ## Reading and Validation
 
-The same mistake is a warning when you read a file and an error when you calculate with it. Broken or unfinished data can be opened and repaired, but not turned into a result.
+Apart from duplicate ids, which are refused at once, a mistake is a warning when you read a file and an error when you calculate with it. Unfinished data can be opened and repaired, but not turned into a result.
 
 | Step | What is checked | If something is wrong |
 |------|-----------------|-----------------------|
 | **Read** (psforge-grid) | How the file was read: records skipped, data not interpreted | `ParseWarning`, details in `System.parse_report`. `strict=True` raises if a record was skipped |
-| **Read** (psforge-grid) | `System.validate()`: broken references, duplicate ids, no slack bus | `ValidationWarning`. The system is returned as the file states it |
+| **Read** (psforge-grid) | Duplicate ids, or two buses with the same number | `DuplicateIdError`. References to them are ambiguous, so correct the file |
+| **Read** (psforge-grid) | `System.validate()`: broken references and other clear mistakes | `ValidationWarning`. The system is returned as the file states it |
 | **Calculate** (psforge-flow, psforge-fault) | `System.validate()` again, plus what that analysis needs | `ValueError`, and nothing is calculated |
 
 ```python
@@ -217,7 +218,7 @@ system = System.from_raw("ieee14.raw")  # warns about clear mistakes
 errors = system.validate()  # [] when nothing is wrong
 ```
 
-psforge-grid checks only clear mistakes. What a power flow or a short-circuit study needs beyond that belongs to the package that runs it. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate. A study that needs no slack bus can pass `require_slack=False`.
+psforge-grid checks only what is wrong in any system. What one kind of analysis needs belongs to the package that runs it: psforge-flow checks for a slack bus, and psforge-fault does not need one. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate.
 
 ## LLM Affinity Design
 
