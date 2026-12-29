@@ -609,6 +609,11 @@ class System:
         new element is built and checked before the first one is put in place,
         so a mistake in one leaves the whole system as it was.
 
+        Each element gets its own new values. In some database libraries a
+        method of this name applies one change to everything that matches a
+        filter; to do that here, build the mapping with a comprehension, as in
+        the last example.
+
         Args:
             changes: New values by field name, for each element id.
 
@@ -629,9 +634,9 @@ class System:
             >>> new["LD1"].p_load, system.generators[0].p_gen
             (0.5, 0.5)
 
-            The same change for many elements:
+            One change for every element that matches a condition:
 
-            >>> new = system.update_many({load.id: {"status": 0} for load in system.loads})
+            >>> new = system.update_many({load.id: {"status": 0} for load in system.loads if load.p_load > 0.4})
         """
         lists: tuple[list[Any], ...] = (
             self.buses,
