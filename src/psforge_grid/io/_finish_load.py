@@ -1,9 +1,13 @@
 """The last step every built-in parser shares.
 
-Reading ends the same way whatever the format: check that the elements refer to
-buses that exist, attach the report, stop if the caller asked for ``strict``,
-and say out loud what the report holds. Keeping it in one place is what makes
-the formats behave alike.
+Reading ends the same way whatever the format: attach the report, stop if the
+caller asked for ``strict``, say out loud what the report holds, and warn about
+what ``System.validate()`` finds. Keeping it in one place is what makes the
+formats behave alike.
+
+The report is about the file: what was skipped or not interpreted. The findings
+of ``validate()`` are about the system, which the caller may go on to repair, so
+they are announced but not stored in the report.
 """
 
 from __future__ import annotations
@@ -12,15 +16,13 @@ import sys
 import warnings
 from pathlib import Path
 
-from psforge_grid.io.errors import MalformedRecordError, ParseWarning
-from psforge_grid.io.parse_report import ParseReportBuilder
-from psforge_grid.models._system_checks import reference_errors
+from psforge_grid.io.errors import MalformedRecordError, ParseWarning, ValidationWarning
+from psforge_grid.io.parse_report import ParseReportBuilder, SkippedRecord
 from psforge_grid.models.system import System
 
 _PACKAGE = __name__.partition(".")[0]
 
-#: How many broken references a warning spells out. One lost bus can break
-#: hundreds of them, and ``System.validate()`` lists them all.
+#: How many skipped records or mistakes a warning spells out.
 _EXAMPLES = 3
 
 
@@ -32,11 +34,7 @@ def finish_load(
     strict: bool,
     noun: str = "record",
 ) -> System:
-    """Check references, attach the parse report, and announce its warnings.
-
-    A reference to a missing bus is reported, not repaired: the element stays
-    in the system as the file states it, because guessing another bus or
-    dropping the element would hide the fault in the file.
+    """Attach the parse report, and announce its warnings and those of ``validate()``.
 
     Args:
         system: The system the parser built.
@@ -51,18 +49,7 @@ def finish_load(
     Raises:
         MalformedRecordError: If ``strict`` is set and a record was skipped.
     """
-    broken = reference_errors(system)
-    if broken:
-        shown = "; ".join(broken[:_EXAMPLES])
-        more = f"; and {len(broken) - _EXAMPLES} more" if len(broken) > _EXAMPLES else ""
-        builder.warn(
-            f"{len(broken)} reference(s) name an element that was not read: {shown}{more}. "
-            "The elements are kept as the file states them; System.validate() lists every one"
-        )
-
     report = builder.build()
-    system.parse_report = report
-
     if strict and report.skipped:
         first = report.skipped[0]
         # Formats without line numbers identify the record by its section.
@@ -73,11 +60,45 @@ def finish_load(
             line_no=first.line_no or None,
         )
 
+    if report.skipped:
+        # A lost load or generator breaks no reference, so System.validate()
+        # cannot notice it. This is the only place that can.
+        builder.warn(_describe_skipped(report.skipped, noun))
+        report = builder.build()
+    system.parse_report = report
+
     # The report alone is easy to overlook, and the values look plausible.
     stacklevel = _caller_stacklevel()
     for message in report.warnings:
         warnings.warn(f"{Path(filepath).name}: {message}", ParseWarning, stacklevel=stacklevel)
+    errors = system.validate()
+    if errors:
+        message = _describe_mistakes(errors)
+        warnings.warn(f"{Path(filepath).name}: {message}", ValidationWarning, stacklevel=stacklevel)
     return system
+
+
+def _describe_skipped(skipped: tuple[SkippedRecord, ...], noun: str) -> str:
+    """Say how many records are missing from the system, with the first few reasons."""
+    shown = "; ".join(
+        f"{record.section}{f' line {record.line_no}' if record.line_no else ''}: {record.reason}"
+        for record in skipped[:_EXAMPLES]
+    )
+    more = f"; and {len(skipped) - _EXAMPLES} more" if len(skipped) > _EXAMPLES else ""
+    return (
+        f"{len(skipped)} {noun}(s) could not be read and are missing from the system: "
+        f"{shown}{more}. System.parse_report.skipped lists every one"
+    )
+
+
+def _describe_mistakes(errors: list[str]) -> str:
+    """Say what ``System.validate()`` found, with the first few messages."""
+    shown = "; ".join(errors[:_EXAMPLES])
+    more = f"; and {len(errors) - _EXAMPLES} more" if len(errors) > _EXAMPLES else ""
+    return (
+        f"{len(errors)} mistake(s) in the system: {shown}{more}. "
+        "The data is kept as the file states it; System.validate() lists every one"
+    )
 
 
 def _caller_stacklevel() -> int:

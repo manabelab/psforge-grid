@@ -28,9 +28,7 @@ def _issue(level: str, message: str) -> Issue:
 def structural_errors(system: System) -> list[str]:
     """Run the checks of :meth:`System.validate`."""
     errors = _id_errors(system)
-    if not system.get_slack_buses():
-        errors.append("No slack bus (bus_type=3) found")
-    errors += reference_errors(system)
+    errors += _reference_errors(system)
     if system.case_time is not None and not CASE_TIME_PATTERN.match(system.case_time):
         errors.append(
             f"case_time {system.case_time!r} is not ISO-8601 "
@@ -57,7 +55,7 @@ def _id_errors(system: System) -> list[str]:
     return errors
 
 
-def reference_errors(system: System) -> list[str]:
+def _reference_errors(system: System) -> list[str]:
     """Check that every reference names an element of this system."""
     bus_ids = {bus.id for bus in system.buses}
     generator_ids = {gen.id for gen in system.generators}
@@ -83,7 +81,8 @@ def reference_errors(system: System) -> list[str]:
 
 def detailed_issues(system: System, strict: bool) -> list[Issue]:
     """Run the checks of :meth:`System.validate_detailed`."""
-    issues = _slack_issues(system)
+    issues = [_issue("error", message) for message in structural_errors(system)]
+    issues += _slack_issues(system)
     if system.parse_report is not None:
         issues += [_issue("warning", message) for message in system.parse_report.warnings]
     for bus in system.buses:
@@ -108,7 +107,7 @@ def detailed_issues(system: System, strict: bool) -> list[Issue]:
 def _slack_issues(system: System) -> list[Issue]:
     slack_buses = system.get_slack_buses()
     if not slack_buses:
-        return [_issue("error", "No slack (swing) bus found in system")]
+        return [_issue("warning", "No slack (swing) bus found. A power flow needs one")]
     if len(slack_buses) > 1:
         return [_issue("warning", f"Multiple slack buses found: {[b.id for b in slack_buses]}")]
     return []

@@ -67,19 +67,29 @@ rewired — and `order` carries the same file position as a float.
 - Docstring examples run in CI (`pytest --doctest-modules src/`, #15) with a
   root `conftest.py` injecting a small `system` into the doctest namespace.
 
-- References to elements that were not read (a branch whose bus is missing, for
-  example) are reported when a file is loaded, in `parse_report.warnings` and as
-  a `ParseWarning`. The elements are kept as the file states them.
 - `System.from_file()` and `System.from_dss()` take `strict=True`. A plugin
   parser without the argument still works; asking it for `strict=True` raises.
 - OpenDSS: `System.parse_report` is filled. It lists elements that were skipped,
   and warns about windings beyond the second, additional Vsources, and power
   elements that are not read (PVSystem, Storage, and others).
+- Records that could not be read are announced with a `ParseWarning` when a file
+  is loaded, in every format. They were only in `parse_report.skipped`, and a
+  missing load or generator leaves nothing else to notice.
+- `System.validate()` runs when a file is loaded, and what it finds is announced
+  with a `ValidationWarning` (`psforge_grid.io.errors`). Apart from duplicate ids
+  (see Changed), the file is not refused and the data is kept as the file states it, also with `strict=True`.
 - The base case of a scenario file can be in any format `System.from_file()`
   reads. Only psforge-grid JSON was accepted before.
 
 ### Changed
 
+- **A file with a duplicate id, or two buses with the same number, is refused**
+  with a `DuplicateIdError` that names both places. References to such an id are
+  ambiguous. RAW and MATPOWER used to rename the second bus (`B5_2`) and attach
+  every reference to the first, without a word.
+- **`System.validate()` no longer reports a missing slack bus.** Only a power flow
+  needs one, so psforge-flow checks for it. `validate_detailed()` and
+  `psforge-grid validate` still mention it, as a warning instead of an error.
 - `ScenarioSet.resolve()` rejects values the element itself would reject, such
   as `status=7` or `tap_ratio=0`, and names the scenario. They were applied
   without a check, and `System.validate()` did not notice them either.
@@ -111,6 +121,9 @@ rewired — and `order` carries the same file position as a float.
   a clean parse report. The record was taken for the v33 layout, so the status
   came from a rating column. Affects 0.10.0 only; the layout now follows the
   `REV` stated in the header.
+- `System.validate_detailed()`, and `psforge-grid validate` which uses it, did not
+  report what `System.validate()` finds: a file with broken references passed. These
+  are now errors.
 - `System.validate_detailed()` never reported a voltage above 1.2 pu as "very
   high": the 1.1 pu check caught it first. It is now an error in strict mode.
 

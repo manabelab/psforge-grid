@@ -1,7 +1,7 @@
 """Every format is checked the same way when it is loaded.
 
-A caller should not need to know which parser ran to know whether a broken
-reference is reported, whether ``strict`` works, or whether a report exists.
+A caller should not need to know which parser ran to know whether ``strict``
+works, or whether a report exists.
 """
 
 from __future__ import annotations
@@ -13,7 +13,12 @@ from pathlib import Path
 import pytest
 
 from psforge_grid.io import _registry
-from psforge_grid.io.errors import MalformedRecordError, ParseWarning
+from psforge_grid.io.errors import (
+    DuplicateIdError,
+    MalformedRecordError,
+    ParseWarning,
+    ValidationWarning,
+)
 from psforge_grid.io.factories import ParserFactory, WriterFactory
 from psforge_grid.models import Branch, Bus, Generator, Load, System
 from psforge_grid.models.scenario import Modification, ScenarioDefinition, ScenarioSet
@@ -61,71 +66,170 @@ def _dss(tmp_path: Path, extra: str = "") -> Path:
     return path
 
 
-class TestBrokenReferencesAreReported:
-    """A branch to a bus that is not in the file is named when it is loaded."""
+class TestLoadingWarnsAboutMistakes:
+    """Loading runs validate() and warns; it does not refuse or repair the data."""
 
     def test_raw(self, tmp_path: Path) -> None:
         path = tmp_path / "tiny.raw"
         _system().to_raw(path)
         lines = path.read_text().splitlines()
-        row = next(i for i, x in enumerate(lines) if "BEGIN BRANCH DATA" in x.upper()) + 1
-        fields = lines[row].split(",")
-        fields[1] = "99"
-        lines[row] = ",".join(fields)
-        path.write_text("\n".join(lines) + "\n")
+        first_bus = next(i for i, line in enumerate(lines[3:], 3) if line.strip().startswith("1,"))
+        del lines[first_bus]
+        path.write_text("\n".join(lines))
+        with pytest.warns(ValidationWarning, match="tiny.raw: 2 mistake.*'B1' not in system"):
+            System.from_raw(path)
 
-        with pytest.warns(ParseWarning, match="to_bus_id 'B99' not in system"):
-            system = System.from_raw(path)
-        assert len(system.branches) == 1
-        assert system.parse_report is not None
-        assert not system.parse_report.is_clean
-
-    def test_matpower(self, tmp_path: Path) -> None:
-        path = tmp_path / "tiny.m"
-        path.write_text(MATPOWER)
-        with pytest.warns(ParseWarning, match="to_bus_id 'B99' not in system"):
-            system = System.from_matpower(path)
-        assert [b.to_bus_id for b in system.branches] == ["B2", "B99"]
-
-    def test_json(self, tmp_path: Path) -> None:
+    def test_a_missing_slack_bus_is_not_a_mistake_in_the_data(self, tmp_path: Path) -> None:
+        """Only a power flow needs one, so psforge-flow checks for it."""
         path = tmp_path / "tiny.psfg.json"
-        _system(to_bus="B99").to_json(path)
-        with pytest.warns(ParseWarning, match="to_bus_id 'B99' not in system"):
+        System(buses=[Bus("B1", bus_type=1)]).to_json(path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             System.from_json(path)
 
-    def test_many_broken_references_make_one_short_warning(self, tmp_path: Path) -> None:
+    def test_matpower_keeps_the_data_even_when_strict(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.m"
+        path.write_text(MATPOWER)
+        with pytest.warns(ValidationWarning, match="to_bus_id 'B99' not in system"):
+            system = System.from_matpower(path, strict=True)
+        assert [b.to_bus_id for b in system.branches] == ["B2", "B99"]
+
+    def test_the_parse_report_is_about_the_file_only(self, tmp_path: Path) -> None:
+        """The system can be repaired later; the report would keep the old finding."""
+        path = tmp_path / "tiny.psfg.json"
+        _system(to_bus="B99").to_json(path)
+        with pytest.warns(ValidationWarning):
+            system = System.from_json(path)
+        assert system.parse_report is not None
+        assert system.parse_report.is_clean
+
+    def test_many_mistakes_make_one_short_warning(self, tmp_path: Path) -> None:
         system = _system()
         system.loads = [Load(f"LD{n}", bus_id="B99", p_load=0.1) for n in range(1, 51)]
         path = tmp_path / "tiny.psfg.json"
         system.to_json(path)
-        with pytest.warns(ParseWarning) as caught:
+        with pytest.warns(ValidationWarning) as caught:
             System.from_json(path)
         assert len(caught) == 1
-        assert "50 reference(s)" in str(caught[0].message)
+        assert "50 mistake(s)" in str(caught[0].message)
         assert "and 47 more" in str(caught[0].message)
-
-    def test_strict_does_not_raise_for_a_reference(self, tmp_path: Path) -> None:
-        """The record was read; only what it points at is missing."""
-        path = tmp_path / "tiny.m"
-        path.write_text(MATPOWER)
-        with pytest.warns(ParseWarning):
-            System.from_matpower(path, strict=True)
 
     @pytest.mark.parametrize(
         "name", ["ieee14.raw", "39bus.raw", "pglib_opf_case118_ieee.m", "ieee14.psfg.json"]
     )
     def test_sound_files_stay_silent(self, name: str) -> None:
         with warnings.catch_warnings():
-            warnings.simplefilter("error", ParseWarning)
+            warnings.simplefilter("error")
             System.from_file(FIXTURES / name)
 
-    @pytest.mark.parametrize("method", ["from_file", "from_matpower"])
-    def test_the_warning_points_at_the_calling_line(self, tmp_path: Path, method: str) -> None:
-        path = tmp_path / "tiny.m"
-        path.write_text(MATPOWER)
+    @pytest.mark.parametrize("method", ["from_file", "from_raw"])
+    def test_a_warning_points_at_the_calling_line(self, tmp_path: Path, method: str) -> None:
+        path = tmp_path / "tiny.raw"
+        _system().to_raw(path)
+        header, rest = path.read_text().split("\n", 1)
+        path.write_text(",".join(header.split(",")[:2]) + "\n" + rest)  # no REV: warns
         with pytest.warns(ParseWarning) as caught:
             getattr(System, method)(path)
         assert caught[0].filename == __file__
+
+
+class TestDuplicatesAreRefused:
+    """References to a duplicate are ambiguous, so no System can be returned."""
+
+    def test_raw_bus_number(self, tmp_path: Path) -> None:
+        lines = (FIXTURES / "ieee14.raw").read_text().splitlines()
+        at = next(i for i, line in enumerate(lines[3:], 3) if line.strip().startswith("2,"))
+        lines.insert(at + 1, lines[at])
+        path = tmp_path / "twice.raw"
+        path.write_text("\n".join(lines))
+        expected = f"bus number 2 is used by two bus records, on lines {at + 1} and {at + 2}"
+        with pytest.raises(DuplicateIdError, match=expected) as caught:
+            System.from_raw(path)
+        assert caught.value.filepath == str(path)
+        assert caught.value.line_no == at + 2
+
+    def test_matpower_bus_number(self, tmp_path: Path) -> None:
+        path = tmp_path / "twice.m"
+        path.write_text(MATPOWER.replace(" 2 1 10 5", " 1 1 10 5"))
+        with pytest.raises(DuplicateIdError, match="bus number 1 .* on lines 4 and 5"):
+            System.from_matpower(path)
+
+    @pytest.mark.parametrize(
+        ("extra", "places"),
+        [
+            (Branch("BR1", "B1", "B2", r_pu=0.0, x_pu=0.2), "branches.0. and branches.1."),
+            (Branch("G1", "B1", "B2", r_pu=0.0, x_pu=0.2), "branches.1. and generators.0."),
+        ],
+    )
+    def test_json_id(self, tmp_path: Path, extra: Branch, places: str) -> None:
+        path = tmp_path / "twice.psfg.json"
+        system = _system()
+        system.branches.append(extra)
+        system.to_json(path)
+        with pytest.raises(DuplicateIdError, match=f"id '{extra.id}' is used by both {places}"):
+            System.from_json(path)
+
+    def test_json_v1_bus_number(self, tmp_path: Path) -> None:
+        path = tmp_path / "v1.psfg.json"
+        document = {
+            "metadata": {"format": "psforge-grid", "version": "1.0"},
+            "system": {"base_mva": 100.0},
+            "buses": [{"bus_id": 5, "bus_type": 3}, {"bus_id": 5, "bus_type": 1}],
+        }
+        path.write_text(json.dumps(document))
+        with pytest.raises(DuplicateIdError, match=r"bus number 5 .*buses\[0\] and buses\[1\]"):
+            System.from_json(path)
+
+    def test_file_with_one_unreadable_copy_still_loads(self, tmp_path: Path) -> None:
+        """Only elements that could be read count: the skipped one is announced."""
+        path = tmp_path / "tiny.psfg.json"
+        _system().to_json(path)
+        data = json.loads(path.read_text())
+        data["branches"].append({"id": "BR1", "no_such_field": 1})
+        path.write_text(json.dumps(data))
+        with pytest.warns(ParseWarning, match="no_such_field"):
+            system = System.from_json(path)
+        assert [b.id for b in system.branches] == ["BR1"]
+
+
+class TestSkippedRecordsAreAnnounced:
+    """A lost load breaks no reference, so only the loader can notice it."""
+
+    def test_raw_load(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.raw"
+        _system().to_raw(path)
+        lines = path.read_text().splitlines()
+        row = next(i for i, x in enumerate(lines) if "BEGIN LOAD DATA" in x.upper()) + 1
+        lines[row] = "oops" + lines[row]
+        path.write_text("\n".join(lines) + "\n")
+
+        with pytest.warns(ParseWarning, match=r"1 record\(s\) could not be read.*LOAD DATA"):
+            system = System.from_raw(path)
+        assert system.loads == []
+        assert system.validate() == []
+
+    def test_matpower(self, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.m"
+        path.write_text(MATPOWER.replace(" 1 2 0.01", " 1 2 oops"))
+        with pytest.warns(ParseWarning, match=r"1 row\(s\) could not be read.*'oops'"):
+            System.from_matpower(path)
+
+    def test_many_skipped_records_make_one_short_warning(self, tmp_path: Path) -> None:
+        system = _system()
+        system.loads = [Load(f"LD{n}", bus_id="B2", p_load=0.1) for n in range(1, 51)]
+        path = tmp_path / "tiny.psfg.json"
+        system.to_json(path)
+        data = json.loads(path.read_text())
+        for load in data["loads"]:
+            load["p_load"] = None
+            load["bogus"] = 1
+        path.write_text(json.dumps(data))
+        with pytest.warns(ParseWarning) as caught:
+            loaded = System.from_json(path)
+        assert loaded.loads == []
+        assert len(caught) == 1
+        assert "50 element(s)" in str(caught[0].message)
+        assert "and 47 more" in str(caught[0].message)
 
 
 class TestStrictReachesEveryFormat:

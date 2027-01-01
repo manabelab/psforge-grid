@@ -201,6 +201,25 @@ systems = ScenarioSet.from_json("contingencies.psfg.json").resolve()
 
 </details>
 
+## Reading and Validation
+
+Apart from duplicate ids, which are refused at once, a mistake is a warning when you read a file and an error when you calculate with it. Unfinished data can be opened and repaired, but not turned into a result.
+
+| Step | What is checked | If something is wrong |
+|------|-----------------|-----------------------|
+| **Read** (psforge-grid) | How the file was read: records skipped, data not interpreted | `ParseWarning`, details in `System.parse_report`. `strict=True` raises if a record was skipped |
+| **Read** (psforge-grid) | Duplicate ids, or two buses with the same number | `DuplicateIdError`. References to them are ambiguous, so correct the file |
+| **Read** (psforge-grid) | `System.validate()`: broken references and other clear mistakes | `ValidationWarning`. The system is returned as the file states it |
+| **Calculate** (psforge-flow, psforge-fault) | `System.validate()` again, plus what that analysis needs | `ValueError`, and nothing is calculated |
+
+```python
+system = System.from_raw("ieee14.raw")  # warns about clear mistakes
+# ... change the system ...
+errors = system.validate()  # [] when nothing is wrong
+```
+
+psforge-grid checks only what is wrong in any system. What one kind of analysis needs belongs to the package that runs it: psforge-flow checks for a slack bus, and psforge-fault does not need one. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate.
+
 ## LLM Affinity Design
 
 > **"Pickaxe in the Gold Rush"** - psforge is designed for seamless LLM integration.

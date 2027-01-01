@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from psforge_grid.io._finish_load import finish_load
-from psforge_grid.io.errors import FileFormatError
+from psforge_grid.io.errors import DuplicateIdError, FileFormatError
 from psforge_grid.io.json_writer import FORMAT_NAME
 from psforge_grid.io.parse_report import ParseReportBuilder
 from psforge_grid.io.protocols import IParser
@@ -70,6 +70,8 @@ def _parse_json_impl(filepath: str | Path, *, strict: bool = False) -> System:
         FileNotFoundError: If the file does not exist
         FileFormatError: If the file is not valid JSON, or not a psforge-grid
             JSON file
+        DuplicateIdError: If two elements have the same id (in a 1.x file,
+            two buses the same number)
         MalformedRecordError: If ``strict`` is set and an element was skipped
     """
     path = Path(filepath)
@@ -105,7 +107,7 @@ def _parse_json_impl(filepath: str | Path, *, strict: bool = False) -> System:
 
     version = str(metadata.get("version", "1.0"))
     if version.startswith("1"):
-        data = _migrate_v1(data)
+        data = _migrate_v1(data, str(path))
 
     # Parse system-level fields
     sys_data = data.get("system", {})
@@ -114,16 +116,26 @@ def _parse_json_impl(filepath: str | Path, *, strict: bool = False) -> System:
             f'"system" is {type(sys_data).__name__}, expected an object', filepath=str(path)
         )
 
+    positions: dict[str, str] = {}  # id -> where the file defines it
+
     def build_all(key: str, factory: Callable[..., Any]) -> list[Any]:
         """Build every element of one array, recording the ones that fail."""
         built = []
         for index, item in enumerate(data.get(key, []) or []):
             try:
-                built.append(factory(**item))
+                element = factory(**item)
             except (TypeError, ValueError) as exc:
                 builder.skip(0, f"{key}[{index}]", str(exc), repr(item))
-            else:
-                builder.record_read()
+                continue
+            position = f"{key}[{index}]"
+            if element.id in positions:
+                raise DuplicateIdError(
+                    f"id {element.id!r} is used by both {positions[element.id]} and {position}",
+                    filepath=str(path),
+                )
+            positions[element.id] = position
+            built.append(element)
+            builder.record_read()
         return built
 
     buses = build_all("buses", Bus)
@@ -159,7 +171,7 @@ def _parse_json_impl(filepath: str | Path, *, strict: bool = False) -> System:
     return finish_load(system, builder, path, strict=strict, noun="element")
 
 
-def _migrate_v1(data: dict[str, Any]) -> dict[str, Any]:
+def _migrate_v1(data: dict[str, Any], filepath: str) -> dict[str, Any]:
     """Migrate a version 1.x document to the 2.0 element schema, in place.
 
     v1 identified elements by integer ``bus_id`` and composite keys. This
@@ -174,7 +186,8 @@ def _migrate_v1(data: dict[str, Any]) -> dict[str, Any]:
     - diagram keys: bus numbers / "f_t_ckt" strings -> element ids
 
     Every id goes through make_unique against all ids generated so far, so
-    even a v1 file with duplicate keys loads into a valid v2 System.
+    duplicate composite keys still give distinct ids. A duplicate ``bus_id``
+    raises DuplicateIdError: the references to it are ambiguous.
     """
     used: set[str] = set()
 
@@ -190,8 +203,16 @@ def _migrate_v1(data: dict[str, Any]) -> dict[str, Any]:
         return (source_id or "").strip() or "1"
 
     bus_id_map: dict[int, str] = {}  # v1 bus number -> v2 Bus.id
+    bus_positions: dict[int, int] = {}
     for i, b in enumerate(data.get("buses", [])):
         number = b.pop("bus_id")
+        if number in bus_positions:
+            raise DuplicateIdError(
+                f"bus number {number} is used by both buses[{bus_positions[number]}] "
+                f"and buses[{i}]",
+                filepath=filepath,
+            )
+        bus_positions[number] = i
         b["id"] = take(f"B{number}")
         b["number"] = number
         b.setdefault("order", float(i + 1))

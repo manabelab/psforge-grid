@@ -539,20 +539,28 @@ class System:
     # =========================================================================
 
     def validate(self) -> list[str]:
-        """Validate system consistency.
+        """Check for clear mistakes in the system data.
 
-        Checks structural integrity of the system data, including:
+        Checks structural integrity of the system data:
         - Element id syntax ([A-Za-z0-9_]+; catches data loaded around
           __post_init__, e.g. hand-edited JSON)
         - Duplicate ids across ALL element types (system-wide uniqueness)
-        - Slack bus existence
         - Branch bus references (from_bus_id, to_bus_id)
         - Generator, load, and shunt bus references
         - GeneratorCost generator references (generator_id)
         - case_time format (ISO-8601, partial precision allowed)
 
-        Returns a list of error messages. An empty list means the system
-        is valid and ready for power flow calculation.
+        These are mistakes in any system, whatever it is used for. What only
+        one kind of analysis needs is checked by the package that runs it: a
+        power flow needs a slack bus, for example, and a short-circuit study
+        does not.
+
+        Reading a file runs this once and issues a ``ValidationWarning`` for
+        what it finds, without refusing the file. Duplicate ids are the
+        exception: a file that has them is refused with a ``DuplicateIdError``,
+        because its references are ambiguous. Call this again after changing
+        the system. The analysis packages call it before they calculate and
+        treat the findings as errors.
 
         Returns:
             List of validation error messages. Empty list means valid.
@@ -565,17 +573,22 @@ class System:
             ... else:
             ...     print("System is valid")
             System is valid
+
+            >>> from psforge_grid.models import Bus, System
+            >>> twice = System(buses=[Bus("B1", bus_type=3), Bus("B1", bus_type=1)])
+            >>> twice.validate()
+            ["Duplicate id 'B1': used by Bus and Bus"]
         """
         return _system_checks.structural_errors(self)
 
     def validate_detailed(self, strict: bool = False) -> list[dict[str, str]]:
         """Run detailed validation checks on the system.
 
-        Performs comprehensive validation including structural integrity,
-        voltage magnitude ranges, PV bus generator presence, and branch
-        impedance sign checks. In strict mode, additional checks such as
-        isolated bus detection are enabled, and some warnings are elevated
-        to errors.
+        Performs comprehensive validation including everything validate()
+        checks (as errors), slack bus existence (a warning), voltage magnitude ranges, PV
+        bus generator presence, and branch impedance sign checks. In strict
+        mode, additional checks such as isolated bus detection are enabled,
+        and some warnings are elevated to errors.
 
         This method extends validate() with power-system-specific heuristic
         checks useful for data quality assurance and pre-analysis screening.

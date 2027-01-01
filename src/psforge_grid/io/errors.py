@@ -76,6 +76,16 @@ class UnsupportedVersionError(ParseError):
     """
 
 
+class DuplicateIdError(ParseError):
+    """Two elements of the file claim the same id, or two buses the same number.
+
+    Raised even when not strict. Every reference to that id is ambiguous, so
+    there is no System to return that says what the file meant: attaching the
+    references to one of the two, or renaming one, would be a guess. The file
+    itself has to be corrected.
+    """
+
+
 class MalformedRecordError(ParseError):
     """A record does not match the layout its format requires.
 
@@ -93,4 +103,17 @@ class ParseWarning(UserWarning):
     To refuse such files instead::
 
         warnings.simplefilter("error", ParseWarning)
+    """
+
+
+class ValidationWarning(UserWarning):
+    """The file was read, but ``System.validate()`` finds mistakes in the system.
+
+    Every built-in parser runs ``validate()`` once after reading and issues this
+    warning instead of refusing the file, so that broken or unfinished data can
+    still be opened and repaired. The analysis packages treat the same findings
+    as errors. To silence or refuse them on load::
+
+        warnings.simplefilter("ignore", ValidationWarning)
+        warnings.simplefilter("error", ValidationWarning)
     """

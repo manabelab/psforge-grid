@@ -375,7 +375,7 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     if case_title:
         system.description = case_title
 
-    ids = IdPool()
+    ids = IdPool(str(filepath))
 
     # Parse BUS DATA section (first: every other element references buses)
     if "BUS_DATA" in sections:
@@ -756,7 +756,7 @@ def _parse_bus_data(
             continue
 
         name = fields[1] if len(fields) > 1 and fields[1] != "" else None
-        bus_id = ids.add_bus(number)
+        bus_id = ids.add_bus(number, line_no)
         order += 1.0
         bus = Bus(
             bus_id,

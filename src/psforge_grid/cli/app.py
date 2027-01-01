@@ -398,7 +398,8 @@ def validate(
     """Validate power system data for consistency.
 
     Checks for common issues such as:
-    - Missing slack bus
+    - Duplicate ids and broken references
+    - Missing slack bus (a warning: only a power flow needs one)
     - Disconnected buses
     - Invalid voltage values
     - Missing generator at PV buses
