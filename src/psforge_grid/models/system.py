@@ -824,6 +824,70 @@ class System:
         self._exchange({places[id_][0]: element for id_, element in new.items()})
         return new
 
+    def add_tags(self, element_id: str, /, *tags: str) -> Element:
+        """Add tags to one element, keeping the ones it has.
+
+        ``update(id, tags=[...])`` replaces every tag, so a tag left out of the
+        list is lost. A tag the element already has is not added twice.
+
+        Args:
+            element_id: Id of the element.
+            *tags: Tags to add, by the ``"key:value"`` convention.
+
+        Returns:
+            The new element.
+
+        Raises:
+            UpdateError: If no element or more than one has this id, or if a
+                tag is not a string.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus
+            >>> system = System(buses=[Bus("B1", bus_type=3, tags=["area:west"])])
+            >>> system.add_tags("B1", "kv:66").tags
+            ('area:west', 'kv:66')
+        """
+        old = self._only(element_id)
+        wrong = [tag for tag in tags if not isinstance(tag, str)]
+        if wrong:
+            raise UpdateError(
+                [f"{type(old).__name__} {old.id}: tag {tag!r} is not a string" for tag in wrong]
+            )
+        new = [tag for tag in dict.fromkeys(tags) if tag not in old.tags]
+        return self.update(element_id, tags=(*old.tags, *new))
+
+    def remove_tags(self, element_id: str, /, *tags: str) -> Element:
+        """Remove tags from one element, keeping the others.
+
+        Args:
+            element_id: Id of the element.
+            *tags: Tags to remove, exactly as they are written.
+
+        Returns:
+            The new element.
+
+        Raises:
+            UpdateError: If no element or more than one has this id, or if the
+                element does not have one of the tags. Nothing is changed then,
+                so a misspelt tag does not go unnoticed.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus
+            >>> system = System(buses=[Bus("B1", bus_type=3, tags=["area:west", "kv:66"])])
+            >>> system.remove_tags("B1", "area:west").tags
+            ('kv:66',)
+        """
+        old = self._only(element_id)
+        missing = [tag for tag in tags if tag not in old.tags]
+        if missing:
+            raise UpdateError(
+                [
+                    f"{type(old).__name__} {old.id} has no tag {tag!r}. Its tags: {list(old.tags)}"
+                    for tag in missing
+                ]
+            )
+        return self.update(element_id, tags=[tag for tag in old.tags if tag not in tags])
+
     def change_id(self, old_id: str, new_id: str) -> Element:
         """Change the id of one element, and every reference to it.
 
@@ -856,11 +920,7 @@ class System:
             >>> system.loads[0].bus_id
             'Sapporo'
         """
-        found = self._places([old_id])[old_id]
-        if len(found) != 1:
-            raise UpdateError([_not_one(old_id, found)])
-        name, position = found[0]
-        old: Element = getattr(self, name)[position]
+        old = self._only(old_id)
         if new_id == old_id:
             return old
         if new_id in self.used_ids():
@@ -869,9 +929,18 @@ class System:
             new: Element = replace(old, id=new_id)
         except ValueError as exc:
             raise UpdateError([f"{type(old).__name__} {old_id}: {exc}"]) from exc
-        self._exchange({(name, position): new})
+        self._exchange({self._places([old_id])[old_id][0]: new})
         self._change_references({old_id: new_id})
         return new
+
+    def _only(self, element_id: str) -> Element:
+        """Return the one element with this id, or raise UpdateError."""
+        found = self._places([element_id])[element_id]
+        if len(found) != 1:
+            raise UpdateError([_not_one(element_id, found)])
+        name, position = found[0]
+        element: Element = getattr(self, name)[position]
+        return element
 
     def _places(self, ids: Iterable[str]) -> dict[str, list[_Place]]:
         """Find where the elements with these ids are, in one pass over the system."""

@@ -256,6 +256,39 @@ class TestAddGeneratorCost:
         assert small_system.generator_costs == ()
 
 
+class TestTags:
+    """Tests for System.add_tags() and System.remove_tags()."""
+
+    def test_added_to_the_ones_it_has(self, small_system: System) -> None:
+        small_system.update("LD1", tags=["area:west"])
+        new = small_system.add_tags("LD1", "kv:66", "area:west", "kv:66")
+        assert new.tags == ("area:west", "kv:66")
+        assert small_system.loads == (new,)
+
+    @pytest.mark.parametrize("id_", ["B1", "BR1", "G1", "LD1"])
+    def test_every_element_type(self, small_system: System, id_: str) -> None:
+        assert small_system.add_tags(id_, "a:1", "b:2").tags == ("a:1", "b:2")
+        assert small_system.remove_tags(id_, "a:1").tags == ("b:2",)
+
+    def test_a_list_is_refused(self, small_system: System) -> None:
+        with pytest.raises(UpdateError, match=r"Load LD1: tag \['kv:66'\] is not a string"):
+            small_system.add_tags("LD1", ["kv:66"])  # type: ignore[arg-type]
+        assert small_system.loads[0].tags == ()
+
+    def test_removing_a_tag_it_does_not_have_changes_nothing(self, small_system: System) -> None:
+        small_system.add_tags("LD1", "area:west", "kv:66")
+        with pytest.raises(UpdateError) as caught:
+            small_system.remove_tags("LD1", "kv:66", "area:wset", "x")
+        assert len(caught.value.errors) == 2
+        assert "Load LD1 has no tag 'area:wset'" in caught.value.errors[0]
+        assert small_system.loads[0].tags == ("area:west", "kv:66")
+
+    def test_unknown_id(self, small_system: System) -> None:
+        for method in (small_system.add_tags, small_system.remove_tags):
+            with pytest.raises(UpdateError, match="No element with id 'LD9'"):
+                method("LD9", "a:1")
+
+
 class TestRemove:
     """Tests for System.remove()."""
 
