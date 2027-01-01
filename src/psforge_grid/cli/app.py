@@ -438,6 +438,9 @@ def validate(
 
     Input format is auto-detected from file extension.
 
+    The exit code is 1 if an error is found, in every output format.
+    Warnings alone give 0.
+
     Examples:
 
         $ psforge-grid validate ieee14.raw
@@ -454,12 +457,12 @@ def validate(
 
         # Run validation
         issues = system.validate_detailed(strict=strict)
+        errors = [i for i in issues if i["level"] == "error"]
 
         # Format output
         if format.lower() == "json":
             import json
 
-            errors = [i for i in issues if i["level"] == "error"]
             result = json.dumps(
                 {
                     # Warnings must not fail the validation: this branch used to
@@ -477,7 +480,6 @@ def validate(
             # inserts newlines mid-string and makes the JSON unparseable.
             _print_plain(result)
         elif format.lower() == "summary":
-            errors = [i for i in issues if i["level"] == "error"]
             warnings = [i for i in issues if i["level"] == "warning"]
             status = "PASSED" if not errors else "FAILED"
             console.print(
@@ -504,12 +506,13 @@ def validate(
                     )
                 console.print(table)
 
-                errors = [i for i in issues if i["level"] == "error"]
                 if errors:
                     console.print(f"\n[red]Validation FAILED[/red] - {len(errors)} error(s) found.")
-                    raise typer.Exit(1) from None
                 else:
                     console.print("\n[yellow]Validation PASSED with warnings[/yellow]")
+
+        if errors:
+            raise typer.Exit(1)
 
     except typer.Exit:
         raise
