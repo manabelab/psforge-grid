@@ -18,11 +18,11 @@ if TYPE_CHECKING:
 
 CASE_TIME_PATTERN = re.compile(
     r"[0-9]{4}(-[0-9]{2}(-[0-9]{2}"
-    r"(T([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?[+-]([01][0-9]|2[0-3]):[0-5][0-9])?)?)?"
+    r"(T([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?([+-]([01][0-9]|2[0-3]):[0-5][0-9])?)?)?)?"
 )
-"""ISO-8601 with partial precision; a time of day needs its UTC offset.
+"""ISO-8601 with partial precision; a time of day can have its UTC offset.
 
-"2026", "2026-08", "2026-08-20", "2026-08-20T15:00+09:00".
+"2026", "2026-08", "2026-08-20", "2026-08-20T15:00", "2026-08-20T15:00+09:00".
 """
 
 Issue = dict[str, str]
@@ -48,8 +48,8 @@ def _case_time_errors(case_time: str | None) -> list[str]:
     if not isinstance(case_time, str) or not CASE_TIME_PATTERN.fullmatch(case_time):
         return [
             f"case_time {case_time!r} is not ISO-8601 as psforge writes it (expected e.g. '2026', "
-            "'2026-08', '2026-08-20', '2026-08-20T15:00+09:00'; a time of day needs 'T' before it "
-            "and the UTC offset after it, '+00:00' for UTC)"
+            "'2026-08', '2026-08-20', '2026-08-20T15:00', '2026-08-20T15:00+09:00'; 'T' goes before "
+            "the time of day, and UTC is '+00:00')"
         ]
     year, month, day = (case_time[:10] + "-01-01").split("-")[:3]
     try:

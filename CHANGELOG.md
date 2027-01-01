@@ -46,8 +46,8 @@ rewired — and `order` carries the same file position as a float.
 - `System.id` / `System.order` / `System.tags`, and `System.case_time` —
   the point in time the network data represents, as ISO-8601 with partial
   precision (`"2026"`, `"2026-08"`, `"2026-08-20T15:00+09:00"`), so a monthly
-  snapshot does not need a fabricated day. A time of day needs its UTC offset, so
-  cases from different time zones can be put in order.
+  snapshot does not need a fabricated day. A time of day can have its UTC offset, so
+  cases from different time zones can be put in order; without one it is local time.
 - `System.get_element(id)` — cross-type lookup by unified id.
 - `System.update(id, **fields)` — change an element of any type by its id. The new
   values are checked, and nothing changes if one is wrong.

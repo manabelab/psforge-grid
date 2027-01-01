@@ -672,6 +672,8 @@ class TestSystemValidation:
             "2026-08",
             "2026-08-20",
             "2028-02-29",
+            "2026-08-20T15:00",
+            "2026-08-20T15:00:30",
             "2026-08-20T15:00+09:00",
             "2026-08-20T15:00:30+09:00",
             "2026-08-20T06:00+00:00",
@@ -680,15 +682,15 @@ class TestSystemValidation:
         ],
     )
     def test_validate_case_time_accepted_forms(self, case_time: str) -> None:
-        """Year, month, day, or a time of day with its UTC offset all pass."""
+        """Year, month, day, or a time of day with or without its UTC offset all pass."""
         system = System(buses=[Bus("B1", bus_type=3)], case_time=case_time)
         assert system.validate() == []
 
     @pytest.mark.parametrize(
         "case_time",
         [
-            "2026-08-20T15:00",  # no offset
-            "2026-08-20 15:00+09:00",  # space instead of T
+            "2026-08-20 15:00",  # space instead of T
+            "2026-08-20 15:00+09:00",
             "2026-08-20T06:00Z",  # UTC is written +00:00
             "2026-08-20T15:00+0900",
             "2026-08-20T15:00+09",
@@ -733,6 +735,14 @@ class TestSystemValidation:
         assert sorted(shuffled, key=datetime.fromisoformat) == in_order
         first, second = (datetime.fromisoformat(t) for t in in_order[2:])
         assert second - first == timedelta(hours=1)
+
+    def test_case_times_with_and_without_offset_cannot_be_ordered(self) -> None:
+        """Both are valid, but ordering them raises instead of guessing a time zone."""
+        mixed = ["2026-08-20T15:00+09:00", "2026-08-20T10:00"]
+        for case_time in mixed:
+            assert System(case_time=case_time).validate() == []
+        with pytest.raises(TypeError):
+            sorted(mixed, key=datetime.fromisoformat)
 
     def test_validate_modified_system_valid(self, ieee14_system: System) -> None:
         """System modified via add_* methods passes validation."""
