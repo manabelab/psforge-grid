@@ -24,6 +24,7 @@ from psforge_grid.io.numbering import bus_number_map
 from psforge_grid.io.protocols import IWriter
 
 if TYPE_CHECKING:
+    from psforge_grid.models.branch import Branch
     from psforge_grid.models.system import System
 
 
@@ -101,12 +102,12 @@ class RawWriter(IWriter):
         lines.append("0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA")
 
         # Fixed shunt data
+        shunt_ids = _shunt_ids(system)
         for shunt in system.shunts:
             g_mw = shunt.g_pu * base_mva
             b_mvar = shunt.b_pu * base_mva
-            shunt_id = f"'{shunt.shunt_id or '1'}'"
             lines.append(
-                f" {num_map[shunt.bus_id]},{shunt_id},{shunt.status},{g_mw:.6f},{b_mvar:.6f}"
+                f" {num_map[shunt.bus_id]},'{shunt_ids[shunt.id]}',{shunt.status},{g_mw:.6f},{b_mvar:.6f}"
             )
         lines.append("0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA")
 
@@ -169,11 +170,11 @@ class RawWriter(IWriter):
             )
             # Line 2: impedance
             lines.append(f" {br.r_pu:.6f},{br.x_pu:.6f},{base_mva:.1f}")
-            # Line 3: winding 1
+            # Line 3: winding 1, with COD, CONT, RMA, RMI, VMA, VMI, NTP after the ratings
             lines.append(
                 f" {br.tap_ratio:.6f},0.0,{shift_deg:.6f},"
                 f"{rate_a:.2f},0.00,0.00,"
-                f"0,0,1.1,0.9,1.1,0.9,0,0,0.0"
+                f"{_tap_changer(br, num_map)},0,0.0"
             )
             # Line 4: winding 2
             lines.append(" 1.000000,0.0")
@@ -182,6 +183,52 @@ class RawWriter(IWriter):
 
         path = Path(filepath)
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _tap_changer(br: Branch, num_map: dict[str, int]) -> str:
+    """Return the fields COD, CONT, RMA, RMI, VMA, VMI and NTP of a transformer.
+
+    RAW states the voltage band, not a target. A transformer with a target alone is
+    written without control, because any band would be invented.
+    """
+    code, bus_number, v_max, v_min = 0, 0, 1.1, 0.9
+    if (
+        br.reg_control_mode in ("primary", "secondary")
+        and br.reg_voltage_max is not None
+        and br.reg_voltage_min is not None
+    ):
+        code, v_max, v_min = 1, br.reg_voltage_max, br.reg_voltage_min
+        # A negative number is a bus on the side of winding 1.
+        secondary = br.reg_control_mode == "secondary"
+        bus_number = num_map[br.to_bus_id] if secondary else -num_map[br.from_bus_id]
+    tap_max = 1.1 if br.tap_max is None else br.tap_max
+    tap_min = 0.9 if br.tap_min is None else br.tap_min
+    return (
+        f"{code},{bus_number},{tap_max:.6f},{tap_min:.6f},{v_max:.6f},{v_min:.6f},"
+        f"{br.tap_positions or 0}"
+    )
+
+
+def _shunt_ids(system: System) -> dict[str, str]:
+    """Return the RAW identifier of every shunt, by ``Shunt.id``.
+
+    RAW tells the shunts of one bus apart by this identifier alone. A shunt
+    without a ``shunt_id`` gets the smallest number free at its bus, so that it
+    does not replace another one when the file is read.
+    """
+    used: dict[str, set[str]] = {}
+    for shunt in system.shunts:
+        if shunt.shunt_id:
+            used.setdefault(shunt.bus_id, set()).add(shunt.shunt_id)
+    result = {}
+    for shunt in system.shunts:
+        taken = used.setdefault(shunt.bus_id, set())
+        number = 1
+        while not shunt.shunt_id and str(number) in taken:
+            number += 1
+        result[shunt.id] = shunt.shunt_id or str(number)
+        taken.add(result[shunt.id])
+    return result
 
 
 def write_raw(system: System, filepath: str | Path) -> None:

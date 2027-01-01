@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import AngleRad, VoltageKV, VoltagePu, validate_units
 
 
 @dataclass(frozen=True)
@@ -66,13 +67,13 @@ class Bus:
 
     id: str
     bus_type: int  # 1: PQ, 2: PV, 3: Slack, 4: Isolated
-    v_magnitude: float = 1.0
-    v_angle: float = 0.0
-    base_kv: float = 1.0
+    v_magnitude: VoltagePu = 1.0
+    v_angle: AngleRad = 0.0
+    base_kv: VoltageKV = 1.0
     area: int = 1
     zone: int = 1
-    v_max: float = 1.1
-    v_min: float = 0.9
+    v_max: VoltagePu = 1.1
+    v_min: VoltagePu = 0.9
     number: int | None = None
     order: float | None = None
     name: str | None = None
@@ -83,11 +84,13 @@ class Bus:
         """Validate bus data after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, or if
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, or if
                 bus_type is not 1, 2, 3, or 4.
         """
         validate_id(self.id, "Bus")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         if self.bus_type not in [1, 2, 3, 4]:
             raise ValueError(

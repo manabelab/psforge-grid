@@ -286,8 +286,10 @@ def _non_numeric_column(row: list[str], count: int) -> str | None:
     """
     for index, value in enumerate(row[:count]):
         try:
-            float(value)
+            readable = not math.isnan(float(value))
         except ValueError:
+            readable = False
+        if not readable:
             return f"column {index + 1} is not a number: {value!r}"
     return None
 
@@ -400,44 +402,45 @@ def _parse_bus_section(
         v_min = float(row[12])
 
         bus_id = ids.add_bus(number, line_no)
-        bus = Bus(
-            bus_id,
-            bus_type=bus_type,
-            v_magnitude=vm,
-            v_angle=math.radians(va_deg),
-            base_kv=base_kv,
-            area=area,
-            zone=zone,
-            v_max=v_max,
-            v_min=v_min,
-            number=number,
-            order=float(len(buses) + 1),
-        )
-        buses.append(bus)
-
-        # Create Load if Pd or Qd is non-zero.
-        # load_id stays None: MATPOWER provides no load identifier.
-        if pd_mw != 0.0 or qd_mvar != 0.0:
-            load = Load(
-                ids.take(f"LD{len(loads) + 1}"),
-                bus_id=bus_id,
-                p_load=pd_mw / base_mva,
-                q_load=qd_mvar / base_mva,
-                order=float(len(loads) + 1),
+        with builder.skip_invalid(line_no, "bus", " ".join(row)):
+            bus = Bus(
+                bus_id,
+                bus_type=bus_type,
+                v_magnitude=vm,
+                v_angle=math.radians(va_deg),
+                base_kv=base_kv,
+                area=area,
+                zone=zone,
+                v_max=v_max,
+                v_min=v_min,
+                number=number,
+                order=float(len(buses) + 1),
             )
-            loads.append(load)
+            buses.append(bus)
 
-        # Create Shunt if Gs or Bs is non-zero.
-        # shunt_id stays None: MATPOWER provides no shunt identifier.
-        if gs_mw != 0.0 or bs_mvar != 0.0:
-            shunt = Shunt(
-                ids.take(f"SH{len(shunts) + 1}"),
-                bus_id=bus_id,
-                g_pu=gs_mw / base_mva,
-                b_pu=bs_mvar / base_mva,
-                order=float(len(shunts) + 1),
-            )
-            shunts.append(shunt)
+            # Create Load if Pd or Qd is non-zero.
+            # load_id stays None: MATPOWER provides no load identifier.
+            if pd_mw != 0.0 or qd_mvar != 0.0:
+                load = Load(
+                    ids.take(f"LD{len(loads) + 1}"),
+                    bus_id=bus_id,
+                    p_load=pd_mw / base_mva,
+                    q_load=qd_mvar / base_mva,
+                    order=float(len(loads) + 1),
+                )
+                loads.append(load)
+
+            # Create Shunt if Gs or Bs is non-zero.
+            # shunt_id stays None: MATPOWER provides no shunt identifier.
+            if gs_mw != 0.0 or bs_mvar != 0.0:
+                shunt = Shunt(
+                    ids.take(f"SH{len(shunts) + 1}"),
+                    bus_id=bus_id,
+                    g_pu=gs_mw / base_mva,
+                    b_pu=bs_mvar / base_mva,
+                    order=float(len(shunts) + 1),
+                )
+                shunts.append(shunt)
 
     return buses, loads, shunts
 
@@ -475,6 +478,7 @@ def _parse_gen_section(
     """
     generators: list[Generator] = []
     row_ids: list[str | None] = []
+    position = 0
 
     for line_no, row in rows:
         if len(row) < 10:
@@ -501,23 +505,26 @@ def _parse_gen_section(
         # MATPOWER status: >0 = in-service, <=0 = out-of-service
         status = 1 if status_raw > 0 else 0
 
+        position += 1
+        row_ids.append(None)  # replaced below once the generator exists
         # machine_id stays None: MATPOWER provides no machine identifier.
-        generator = Generator(
-            ids.take(f"G{len(generators) + 1}"),
-            bus_id=ids.bus_ref(bus_num),
-            p_gen=pg_mw / base_mva,
-            q_gen=qg_mvar / base_mva,
-            v_setpoint=vg,
-            p_max=pmax_mw / base_mva,
-            p_min=pmin_mw / base_mva,
-            q_max=qmax_mvar / base_mva,
-            q_min=qmin_mvar / base_mva,
-            mbase=mbase,
-            status=status,
-            order=float(len(generators) + 1),
-        )
-        generators.append(generator)
-        row_ids.append(generator.id)
+        with builder.skip_invalid(line_no, "gen", " ".join(row)):
+            generator = Generator(
+                ids.take(f"G{position}"),
+                bus_id=ids.bus_ref(bus_num),
+                p_gen=pg_mw / base_mva,
+                q_gen=qg_mvar / base_mva,
+                v_setpoint=vg,
+                p_max=pmax_mw / base_mva,
+                p_min=pmin_mw / base_mva,
+                q_max=qmax_mvar / base_mva,
+                q_min=qmin_mvar / base_mva,
+                mbase=mbase,
+                status=status,
+                order=float(position),
+            )
+            generators.append(generator)
+            row_ids[-1] = generator.id
 
     return generators, row_ids
 
@@ -551,6 +558,7 @@ def _parse_branch_section(
         List of Branch objects
     """
     branches: list[Branch] = []
+    position = 0
 
     for line_no, row in rows:
         if len(row) < 13:
@@ -593,24 +601,26 @@ def _parse_branch_section(
         # Ids carry no connectivity: parallel circuits simply get distinct
         # sequence numbers. circuit_id stays None (MATPOWER has no circuit
         # ID column -- source not provided).
-        branch = Branch(
-            ids.take(f"BR{len(branches) + 1}"),
-            from_bus_id=ids.bus_ref(from_num),
-            to_bus_id=ids.bus_ref(to_num),
-            r_pu=r_pu,
-            x_pu=x_pu,
-            b_pu=b_pu,
-            tap_ratio=tap_ratio,
-            shift_angle=shift_angle,
-            rate_a=rate_a,
-            rate_b=rate_b,
-            rate_c=rate_c,
-            angmin=angmin,
-            angmax=angmax,
-            status=status,
-            order=float(len(branches) + 1),
-        )
-        branches.append(branch)
+        position += 1
+        with builder.skip_invalid(line_no, "branch", " ".join(row)):
+            branch = Branch(
+                ids.take(f"BR{position}"),
+                from_bus_id=ids.bus_ref(from_num),
+                to_bus_id=ids.bus_ref(to_num),
+                r_pu=r_pu,
+                x_pu=x_pu,
+                b_pu=b_pu,
+                tap_ratio=tap_ratio,
+                shift_angle=shift_angle,
+                rate_a=rate_a,
+                rate_b=rate_b,
+                rate_c=rate_c,
+                angmin=angmin,
+                angmax=angmax,
+                status=status,
+                order=float(position),
+            )
+            branches.append(branch)
 
     return branches
 
@@ -651,6 +661,7 @@ def _parse_gencost_section(
         layout, which the model does not represent.
     """
     costs: list[GeneratorCost] = []
+    position = 0
 
     for row_index, (line_no, row) in enumerate(rows):
         if len(row) < 4:
@@ -687,15 +698,17 @@ def _parse_gencost_section(
         # Extract cost coefficients/points
         coefficients = [float(x) for x in row[4 : 4 + ncost]]
 
-        cost = GeneratorCost(
-            ids.take(f"GC{len(costs) + 1}"),
-            generator_id=generator_id,
-            model=model,
-            startup=startup,
-            shutdown=shutdown,
-            coefficients=coefficients,
-            order=float(len(costs) + 1),
-        )
-        costs.append(cost)
+        position += 1
+        with builder.skip_invalid(line_no, "gencost", " ".join(row)):
+            cost = GeneratorCost(
+                ids.take(f"GC{position}"),
+                generator_id=generator_id,
+                model=model,
+                startup=startup,
+                shutdown=shutdown,
+                coefficients=coefficients,
+                order=float(position),
+            )
+            costs.append(cost)
 
     return costs

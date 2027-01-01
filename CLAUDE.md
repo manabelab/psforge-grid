@@ -61,7 +61,9 @@ psforge_grid/
 │   ├── generator.py
 │   ├── generator_cost.py  # OPF/UC cost functions
 │   ├── load.py
-│   └── shunt.py
+│   ├── shunt.py
+│   ├── result_tables.py # Rules for results stored as rows (RunRow, check)
+│   └── units.py         # Unit of every element field, and the value check
 └── io/                  # File I/O (Interface-Factory pattern)
     ├── __init__.py      # Public exports
     ├── protocols.py     # IParser, IWriter interfaces
@@ -90,13 +92,32 @@ psforge_grid/
 
 | Principle | Application in psforge-grid |
 |-----------|----------------------------|
-| **Explicit over Implicit** | Data classes must include unit information (e.g., `voltage_pu`, `power_mw`) |
+| **Explicit over Implicit** | Every number states its unit: in the field type on the elements (`p_gen: SystemPu`), in the name of a result or output field (`voltage_pu`, `power_mw`) |
 | **Semantic Annotation** | Status enums (`BusStatus.NORMAL`, `BusStatus.LOW_VOLTAGE`) for all entities |
 | **Self-Documenting** | Rich docstrings explaining physical meaning, not just data types |
 
 ### Required Patterns
 
-#### 1. Explicit Units in Field Names
+#### 1. Explicit Units
+
+**Elements** (`Bus`, `Branch`, `Generator`, ...): the type of the field states the unit, using the types in `models/units.py`. The value stays a plain `float`, `field_units()` lists the units, and `validate_units()` checks the value.
+
+```python
+# GOOD: The type states the unit and the base
+@dataclass(frozen=True)
+class Generator:
+    p_gen: SystemPu                     # p.u. on the system MVA base
+    xdpp_pu: MachinePu | None = None    # p.u. on the machine MVA base
+
+# BAD: Nothing but the docstring knows the unit
+@dataclass(frozen=True)
+class Generator:
+    p_gen: float
+```
+
+A unit in the name is optional there. Do not rename existing fields (`r_pu`, `base_kv`): that breaks the calculation packages and the JSON format. Do not add a unit to the name of a new field.
+
+**Results, CLI and other output**: put the unit in the name. The reader of a table or a JSON file does not see the type.
 
 ```python
 # GOOD: Unit is explicit
@@ -171,13 +192,13 @@ class Branch:
     id: str
     from_bus_id: str                        # Bus.id reference
     to_bus_id: str
-    r_pu: float = 0.0
-    x_pu: float = 0.01
+    r_pu: SystemPu = 0.0
+    x_pu: SystemPu = 0.01
 
     # Format-specific fields (Optional + None = source not provided)
     winding_connection: str | None = None   # "wye-wye", "delta-wye", etc.
-    nomv_from: float | None = None          # Winding rated voltage [kV]
-    sbase_mva: float | None = None          # Transformer rated capacity [MVA]
+    nomv_from: VoltageKV | None = None      # Winding rated voltage
+    sbase_mva: PowerMVA | None = None       # Transformer rated capacity
 ```
 
 ### When Adding New Fields
@@ -192,7 +213,7 @@ class Branch:
 
 ### When Modifying Data Classes
 
-1. **Always include unit suffix** in field names (`_pu`, `_mw`, `_mvar`, `_kv`, `_deg`, `_rad`)
+1. **Always state the unit**: element fields by their type (`models/units.py`), result and output fields by a suffix (`_pu`, `_mw`, `_mvar`, `_kv`, `_deg`, `_rad`)
 2. **Use `T | None = None` for format-specific fields** (follow "Optional + None = Source Not Provided" principle)
 3. **Add status enums** for values that can be evaluated (voltage, loading, etc.)
 4. **Write educational docstrings** explaining physical meaning

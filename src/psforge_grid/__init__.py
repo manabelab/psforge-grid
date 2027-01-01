@@ -31,13 +31,17 @@ from psforge_grid.models import (
     Load,
     LoadingStatus,
     Modification,
+    RunRow,
     ScenarioDefinition,
     ScenarioSet,
     Severity,
     Shunt,
     System,
     SystemHealthStatus,
+    Unit,
     VoltageStatus,
+    field_units,
+    validate_result_tables,
 )
 
 try:
@@ -69,6 +73,12 @@ __all__ = [
     "ScenarioDefinition",
     "ScenarioSet",
     "Shunt",
+    # Units
+    "Unit",
+    "field_units",
+    # Rows of calculation results
+    "RunRow",
+    "validate_result_tables",
     # Enums
     "BusType",
     "ConvergenceStatus",

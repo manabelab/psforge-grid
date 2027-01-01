@@ -10,6 +10,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import (
+    MachinePu,
+    PowerMVA,
+    ResistanceOhm,
+    Seconds,
+    SystemPu,
+    VoltageKV,
+    VoltagePu,
+    validate_units,
+)
 
 
 @dataclass(frozen=True)
@@ -93,29 +103,29 @@ class Generator:
 
     id: str
     bus_id: str
-    p_gen: float
-    q_gen: float = 0.0
-    v_setpoint: float = 1.0
-    p_max: float | None = None
-    p_min: float | None = None
-    q_max: float | None = None
-    q_min: float | None = None
-    mbase: float = 100.0
+    p_gen: SystemPu
+    q_gen: SystemPu = 0.0
+    v_setpoint: VoltagePu = 1.0
+    p_max: SystemPu | None = None
+    p_min: SystemPu | None = None
+    q_max: SystemPu | None = None
+    q_min: SystemPu | None = None
+    mbase: PowerMVA = 100.0
     status: int = 1
     machine_id: str | None = None
-    xd_pu: float | None = None
-    xdp_pu: float | None = None
-    xdpp_pu: float | None = None
-    xqpp_pu: float | None = None
-    x2_pu: float | None = None
-    x0_pu: float | None = None
-    ra_pu: float | None = None
-    ta_s: float | None = None
-    kv: float | None = None
+    xd_pu: MachinePu | None = None
+    xdp_pu: MachinePu | None = None
+    xdpp_pu: MachinePu | None = None
+    xqpp_pu: MachinePu | None = None
+    x2_pu: MachinePu | None = None
+    x0_pu: MachinePu | None = None
+    ra_pu: MachinePu | None = None
+    ta_s: Seconds | None = None
+    kv: VoltageKV | None = None
     connection: str | None = None
     model_type: int | None = None
-    rneut: float | None = None
-    xneut: float | None = None
+    rneut: ResistanceOhm | None = None
+    xneut: ResistanceOhm | None = None
     order: float | None = None
     name: str | None = None
     tags: Sequence[str] = ()
@@ -125,11 +135,13 @@ class Generator:
         """Validate generator data after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, or if
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, or if
                 status is not 0 or 1.
         """
         validate_id(self.id, "Generator")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(

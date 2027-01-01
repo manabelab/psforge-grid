@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from psforge_grid.models.shunt import Shunt
 from psforge_grid.models.system import System
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -45,7 +46,7 @@ class TestLargeCaseParsing:
         assert len(activsg2000_system.generators) == 544
         assert len(activsg2000_system.loads) == 1350
         assert len(activsg2000_system.branches) == 3206
-        assert len(activsg2000_system.shunts) == 4
+        assert len(activsg2000_system.shunts) == 157  # 4 fixed, 153 switched
 
     def test_base_mva(self, activsg2000_system: System) -> None:
         """System base is read from the case header."""
@@ -81,12 +82,12 @@ class TestLargeCaseParsing:
         assert len(set(numbers)) == 2000
 
     def test_ids_are_deterministic(self, activsg2000_system: System) -> None:
-        """A second parse yields the same id for every one of the 7104 elements."""
+        """A second parse yields the same id for every one of the 7257 elements."""
         again = System.from_raw(ACTIVSG2000)
         for kind in ("buses", "branches", "generators", "loads", "shunts"):
             first = [element.id for element in getattr(activsg2000_system, kind)]
             assert [element.id for element in getattr(again, kind)] == first, kind
-        assert len(activsg2000_system.used_ids()) == 7104
+        assert len(activsg2000_system.used_ids()) == 7257
 
     def test_ids_follow_file_order(self, activsg2000_system: System) -> None:
         """Buses take their source number; everything else is numbered by position."""
@@ -114,7 +115,7 @@ class TestLargeCaseParsing:
         assert len(activsg2000_system.generators) - len(in_service) == 112
 
     def test_nothing_is_skipped(self, activsg2000_system: System) -> None:
-        """All 7104 records read at this scale, with nothing skipped.
+        """All 7257 records read at this scale, with nothing skipped.
 
         The parser skips records it cannot read rather than inventing values for
         them, so on a file this size a silent regression would show up here as a
@@ -123,19 +124,23 @@ class TestLargeCaseParsing:
         report = activsg2000_system.parse_report
         assert report is not None
         assert report.skipped == (), report.to_description()
-        # The file has switched shunts, which are not supported yet.
+        # 7104 records of the other blocks and 153 switched shunts.
+        assert report.records_read == 7257
         (warning,) = report.warnings
-        assert warning.startswith("SWITCHED SHUNT DATA: not supported; 153 line(s)")
-        assert report.records_read == 7104
+        assert warning.startswith("SWITCHED SHUNT DATA: 153 record(s)")
 
     def test_shunt_buses(self, activsg2000_system: System) -> None:
         """Fixed shunts are attached to the right buses."""
-        assert [shunt.bus_id for shunt in activsg2000_system.shunts] == [
-            "B2017",
-            "B2096",
-            "B3051",
-            "B8005",
-        ]
+        fixed = [shunt.bus_id for shunt in activsg2000_system.shunts if not shunt.tags]
+        assert fixed == ["B2017", "B2096", "B3051", "B8005"]
+
+    def test_switched_shunts(self, activsg2000_system: System) -> None:
+        """The 153 switched shunts are there, at the value the case was saved with."""
+        switched = activsg2000_system.find_by_tags("type:switched_shunt", kind=Shunt)
+        assert len(switched) == 153
+        assert sum(s.b_pu for s in switched if s.is_in_service) * BASE_MVA == pytest.approx(
+            17278.73
+        )
 
 
 class TestLargeCaseTotals:

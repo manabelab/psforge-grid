@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import SystemPu, VoltageKV, validate_units
 
 
 @dataclass(frozen=True)
@@ -67,11 +68,11 @@ class Load:
 
     id: str
     bus_id: str
-    p_load: float
-    q_load: float = 0.0
+    p_load: SystemPu
+    q_load: SystemPu = 0.0
     status: int = 1
     load_id: str | None = None
-    kv: float | None = None
+    kv: VoltageKV | None = None
     connection: str | None = None
     model_type: int | None = None
     order: float | None = None
@@ -83,11 +84,13 @@ class Load:
         """Validate load data after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, or if
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, or if
                 status is not 0 or 1.
         """
         validate_id(self.id, "Load")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(

@@ -5,7 +5,7 @@ Exports System objects to a human/LLM-friendly JSON format with:
 - Snake_case field names, identical to the dataclass fields. Names do not
   carry units: some do (``r_pu``, ``base_kv``), most do not (``p_gen`` is in
   p.u. on the system base, ``v_angle`` in radians). The unit of each field
-  is documented on its dataclass.
+  is given by :func:`psforge_grid.field_units`.
 - None fields omitted by default for compact output
 - Indented output for readability
 

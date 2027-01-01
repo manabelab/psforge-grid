@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Shared rules for calculation results stored as rows**: `RunRow`, the base class
+  for the record of one calculation, and `validate_result_tables()`, which checks
+  that rows refer to elements of the system, state their units and can be stored.
+  The result fields themselves stay in the packages that calculate.
+- `field_units(Generator)` — the unit of every numeric element field, and the base
+  of a per-unit value: `p_gen` is on the system MVA base, `xdpp_pu` on the machine
+  MVA base. Useful for the column comments of a database table. The values
+  themselves are still plain floats, and no field was renamed.
+- **The tap changer of a RAW transformer is read**: the range (`tap_min`, `tap_max`),
+  the number of positions (new field `tap_positions`), the bus whose voltage it
+  regulates (`reg_control_mode`) and the voltage band (new fields `reg_voltage_min`,
+  `reg_voltage_max`). They were ignored, and the RAW writer replaced them with fixed
+  values; it now writes them. `Branch.tap_step` is the change of the ratio per
+  position. RAW states no target voltage, so `reg_target_voltage_pu` stays None. A
+  transformer that regulates another bus or a power flow gives a warning.
+
+### Changed
+
+- **An element refuses a value that is impossible in its unit**: NaN, text such as
+  `"0.5"`, and a negative voltage, MVA rating or time constant. They were stored
+  without a word. Zero, infinity and None are still accepted. A mix-up of units
+  (100 MW given as 100 p.u.) is a possible number and is not noticed.
+- A record with such a value is skipped when a file is read, and announced like any
+  other skipped record. RAW and MATPOWER records with a `status` or cost model the
+  element refuses are now skipped too; they used to stop the whole file.
+- **Reading a RAW file warns about more of what is left out.** These fields were
+  ignored without a word: the constant-current and constant-admittance part of a
+  load (`IP`, `IQ`, `YP`, `YQ`), distributed generation at a load (`DGENP`,
+  `DGENQ`), remote voltage control of a generator (`IREG`), and the shunts at line
+  ends (`GI`, `BI`, `GJ`, `BJ`). The values themselves are still not read.
+- **Switched shunts of a RAW file are read**, as shunts fixed at `BINIT`, the value
+  the case was saved with. They were left out, so bus voltages of a case that
+  depends on them were wrong. They carry the tag `type:switched_shunt`. Automatic
+  switching is not modelled, and a warning says so.
+- **The unit codes of RAW transformers are applied.** `CW`, `CZ` and `CM` other than
+  1 gave a warning and values in the wrong unit: with `CZ=2`, a 50 MVA transformer on
+  a 100 MVA base came out at half its impedance. A record that cannot be converted
+  (unknown code, missing MVA base or bus voltage) is skipped and announced.
+- A RAW transformer with a winding 2 ratio (`WINDV2`) other than 1.0 pu has its
+  impedance multiplied by the square of that ratio, because a branch has its only
+  ratio at the other end. It used to be off by that factor. A winding voltage of 0
+  is no longer read as 1.0; the record is skipped.
+- **Three-winding transformers of a RAW file are read whole**, as three branches that
+  meet at an added bus (`STAR1`, tag `type:star_point`, no `number`). Only windings 1
+  and 2 were read before, so whatever was behind the third one was cut off. The
+  system has one bus more than the file for each of them.
+- The RAW writer gives shunts without a `shunt_id` different identifiers at one bus.
+  All of them used to be written as `'1'`.
+
 ## [0.11.0] - 2027-01-01
 
 ### Changed (BREAKING)
