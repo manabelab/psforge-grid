@@ -18,7 +18,7 @@ import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from psforge_grid.models import _system_checks, _system_text
 from psforge_grid.models.branch import Branch
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
     Element = Bus | Branch | Generator | Load | Shunt | GeneratorCost
     _Place = tuple[str, int]  # a field of the System, and the index in it
+    _E = TypeVar("_E", Bus, Branch, Generator, Load, Shunt, GeneratorCost)
 
 
 def _reference_fields(element: Element) -> tuple[str, ...]:
@@ -1497,6 +1498,81 @@ class System:
             True
         """
         return next((e for e in self.elements() if e.id == element_id), None)
+
+    @overload
+    def find_by_tags(self, *tags: str, kind: None = None) -> list[Element]: ...
+
+    @overload
+    def find_by_tags(self, *tags: str, kind: type[_E]) -> list[_E]: ...
+
+    def find_by_tags(self, *tags: str, kind: type[Any] | None = None) -> list[Any]:
+        """Find the elements that have all of the given tags.
+
+        A tag counts if the element itself has it, or a bus the element is
+        connected to. So with ``"area:..."`` tags on the buses only, this finds
+        the loads, generators, shunts and branches of an area as well. A
+        generator cost has the tags of its generator and of that generator's bus.
+
+        Args:
+            *tags: Tags to look for, compared as whole strings:
+                ``"area:kansai"`` does not find ``"area:kansai2"``.
+            kind: Element class to return, such as ``Load``. All types if None.
+
+        Returns:
+            The elements found, in the order of :meth:`elements`. An empty list
+            if there are none. Elements that are out of service are included.
+
+        Raises:
+            ValueError: If no tag is given.
+            TypeError: If a tag is not a string, or ``kind`` is not an element
+                class.
+
+        Note:
+            A branch is connected to two buses, and either one is enough. A tie
+            line between two areas is therefore found for both of them, and
+            adding up a branch quantity area by area counts it twice. Giving
+            both area tags finds only the tie lines between those two areas.
+
+        Example:
+            >>> from psforge_grid.models import System, Branch, Bus, Load
+            >>> system = System(
+            ...     buses=[
+            ...         Bus("B1", bus_type=3, tags=["area:kansai"]),
+            ...         Bus("B2", bus_type=1, tags=["area:kyushu"]),
+            ...         Bus("B3", bus_type=1, tags=["area:kyushu"]),
+            ...     ],
+            ...     branches=[
+            ...         Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1),
+            ...         Branch("BR2", "B2", "B3", r_pu=0.01, x_pu=0.1),
+            ...     ],
+            ...     loads=[Load("LD1", bus_id="B1", p_load=0.8)],
+            ... )
+            >>> [load.id for load in system.find_by_tags("area:kansai", kind=Load)]
+            ['LD1']
+            >>> [e.id for e in system.find_by_tags("area:kansai", "area:kyushu")]  # tie lines
+            ['BR1']
+        """
+        if not tags:
+            raise ValueError("find_by_tags() needs at least one tag")
+        for tag in tags:
+            if not isinstance(tag, str):
+                raise TypeError(f"Tag {tag!r} is not a string")
+        kinds = (Bus, Branch, Generator, Load, Shunt, GeneratorCost)
+        if kind is not None and kind not in kinds:
+            names = ", ".join(k.__name__ for k in kinds)
+            raise TypeError(f"kind {kind!r} is not an element class. Use one of: {names}")
+
+        wanted = set(tags)
+        found: list[Element] = []
+        # elements() yields buses first and generators before their costs, so
+        # what an element refers to is already here when the element comes up.
+        known: dict[str, set[str]] = {}
+        for element in self.elements():
+            has = set(element.tags).union(*(known.get(id_, ()) for id_ in _references(element)))
+            known.setdefault(element.id, has)
+            if wanted <= has and (kind is None or isinstance(element, kind)):
+                found.append(element)
+        return found
 
     def assign_ids(self) -> dict[str, str]:
         """Regenerate every element id using the standard deterministic rules.
