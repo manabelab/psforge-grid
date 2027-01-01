@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from psforge_grid import System
+from psforge_grid import Branch, System
 from psforge_grid.io.errors import ParseWarning
 
 BASE_MVA = 100.0
@@ -46,6 +46,20 @@ def _two_winding(
     return (
         f" 1,2,0,'1 ',{codes},{mag},2,'T1',1\n {impedance}\n {winding1},0.0,60.0,0,0\n {winding2}"
     )
+
+
+def _regulated(
+    control: str,
+    *,
+    codes: str = "1,1,1",
+    windv: str = "1.0,154.0",
+    windv2: str = "1.0,66.0",
+    ratings: int = 3,
+) -> str:
+    """A transformer whose first winding ends in COD, CONT, RMA, RMI, VMA, VMI, NTP."""
+    rates = ",".join(["60.0"] * ratings)
+    winding1 = f"{windv},0.0,{rates},{control}"
+    return f" 1,2,0,'1 ',{codes},0.0,0.0,2,'T1',1\n 0.0,0.2,50.0\n {winding1}\n {windv2}"
 
 
 def _admittance(r: float, x: float, ratio1: float, ratio2: float) -> list[complex]:
@@ -158,6 +172,108 @@ def test_what_cannot_be_converted_is_skipped_with_the_reason(
     assert system.branches == ()
     assert system.parse_report is not None
     assert reason in system.parse_report.skipped[0].reason
+
+
+class TestTapChanger:
+    def test_range_positions_and_band(self, tmp_path: Path) -> None:
+        branch = _read(tmp_path, _regulated("1,2,1.1,0.9,1.02,0.99,33")).branches[0]
+        assert (branch.tap_min, branch.tap_max, branch.tap_positions) == (0.9, 1.1, 33)
+        assert branch.tap_step == pytest.approx(0.00625)
+        assert branch.reg_control_mode == "secondary"
+        assert (branch.reg_voltage_min, branch.reg_voltage_max) == (0.99, 1.02)
+        # The file states no target, so none is made up.
+        assert branch.reg_target_voltage_pu is None
+
+    @pytest.mark.parametrize(
+        ("code", "windv1", "windv2", "limits"),
+        [
+            (1, "1.0,0.0", "1.1,0.0", "1.1,0.88"),
+            (2, "154.0,0.0", "72.6,0.0", "169.4,135.52"),
+            (3, "1.0,140.0", "1.1,66.0", "1.21,0.968"),  # p.u. of 140 kV
+        ],
+    )
+    def test_the_range_has_the_unit_of_the_ratio(
+        self, tmp_path: Path, code: int, windv1: str, windv2: str, limits: str
+    ) -> None:
+        record = _regulated(
+            f"1,2,{limits},1.02,0.99,33", codes=f"{code},1,1", windv=windv1, windv2=windv2
+        )
+        branch = _read(tmp_path, record).branches[0]
+        # Both are relative to the ratio of winding 2, like tap_ratio.
+        assert branch.tap_max == pytest.approx(1.0)
+        assert branch.tap_min == pytest.approx(0.8)
+
+    @pytest.mark.parametrize("bus", ["1", "-1"])
+    def test_control_of_the_bus_of_winding_1(self, tmp_path: Path, bus: str) -> None:
+        branch = _read(tmp_path, _regulated(f"1,{bus},1.1,0.9,1.02,0.99,33")).branches[0]
+        assert branch.reg_control_mode == "primary"
+
+    def test_control_that_is_switched_off(self, tmp_path: Path) -> None:
+        system = _read(tmp_path, _regulated("-1,2,1.1,0.9,1.02,0.99,33"))
+        branch = system.branches[0]
+        assert branch.reg_control_mode is None and branch.reg_voltage_max is None
+        assert branch.tap_positions == 33
+        assert system.parse_report.warnings == ()
+
+    @pytest.mark.parametrize("control", ["1,3,1.1,0.9,1.02,0.99,33", "1,0,1.1,0.9,1.02,0.99,33"])
+    def test_control_of_another_bus_is_announced(self, tmp_path: Path, control: str) -> None:
+        with pytest.warns(ParseWarning, match="CONT"):
+            branch = _read(tmp_path, _regulated(control)).branches[0]
+        assert branch.reg_control_mode is None
+
+    def test_control_of_a_power_flow_is_announced(self, tmp_path: Path) -> None:
+        with pytest.warns(ParseWarning, match="COD other than 1"):
+            branch = _read(tmp_path, _regulated("3,0,30.0,-30.0,50.0,40.0,33")).branches[0]
+        # These limits are angles, not ratios.
+        assert branch.tap_max is None and branch.tap_positions is None
+
+    def test_omitted_fields_take_the_defaults_of_the_format(self, tmp_path: Path) -> None:
+        branch = _read(tmp_path, _regulated("1,2")).branches[0]
+        assert (branch.tap_min, branch.tap_max, branch.tap_positions) == (0.9, 1.1, 33)
+        assert (branch.reg_voltage_min, branch.reg_voltage_max) == (0.9, 1.1)
+
+    def test_twelve_ratings_of_v34(self, fixtures_dir: Path) -> None:
+        system = System.from_raw(fixtures_dir / "39bus.raw")
+        (branch,) = [br for br in system.branches if br.reg_control_mode is not None]
+        assert system.get_bus(branch.to_bus_id).number == 6
+        assert branch.reg_control_mode == "secondary"
+        assert (branch.tap_min, branch.tap_max, branch.tap_positions) == (0.8, 1.2, 8)
+        assert (branch.reg_voltage_min, branch.reg_voltage_max) == (0.98, 1.17)
+
+    @pytest.mark.parametrize("bus", ["1", "2"])
+    def test_written_and_read_back(self, tmp_path: Path, bus: str) -> None:
+        system = _read(tmp_path, _regulated(f"1,{bus},1.08,0.92,1.02,0.99,17"))
+        for name in ("back.raw", "back.psfg.json"):
+            system.to_file(tmp_path / name)
+            back = System.from_file(tmp_path / name).branches[0]
+            for field in (
+                "tap_min",
+                "tap_max",
+                "tap_positions",
+                "reg_control_mode",
+                "reg_voltage_min",
+                "reg_voltage_max",
+            ):
+                assert getattr(back, field) == getattr(system.branches[0], field)
+
+    def test_no_band_is_invented_when_writing_a_target(self, tmp_path: Path) -> None:
+        system = _read(tmp_path, _regulated("0,0,1.1,0.9,1.1,0.9,0"))
+        assert system.branches[0].tap_max is None  # placeholders
+        system.update(
+            system.branches[0].id, reg_control_mode="secondary", reg_target_voltage_pu=1.0
+        )
+        system.to_raw(tmp_path / "back.raw")
+        assert System.from_raw(tmp_path / "back.raw").branches[0].reg_control_mode is None
+
+    def test_description(self, tmp_path: Path) -> None:
+        text = _read(tmp_path, _regulated("1,2,1.1,0.9,1.02,0.99,33")).branches[0].to_description()
+        assert "Tap range: 0.9000 to 1.1000, 33 positions, step 0.00625" in text
+        assert "Regulates: voltage of B2, band 0.9900 to 1.0200 pu" in text
+
+    @pytest.mark.parametrize("positions", [1, 2.0, True])
+    def test_impossible_number_of_positions(self, positions: object) -> None:
+        with pytest.raises(ValueError, match="tap_positions"):
+            Branch("BR1", "B1", "B2", 0.0, 0.1, tap_positions=positions)  # type: ignore[arg-type]
 
 
 def _three_winding(

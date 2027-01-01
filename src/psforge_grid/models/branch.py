@@ -93,10 +93,19 @@ class Branch:
         reg_target_voltage_pu: Target voltage for voltage regulation [p.u.]
             (default: None). None means the source format did not provide
             this information or regulation is not active.
+        reg_voltage_max: Upper end of the voltage band of a tap changer
+            [p.u.] (default: None). The tap stays where it is while the
+            controlled voltage is inside the band. A source may state the band,
+            the target or both. Filled from ``VMA`` of PSS/E RAW.
+        reg_voltage_min: Lower end of that band [p.u.] (default: None).
+            Filled from ``VMI`` of PSS/E RAW.
         tap_max: Maximum tap ratio limit (default: None).
             None means the source format did not provide this information.
         tap_min: Minimum tap ratio limit (default: None).
             None means the source format did not provide this information.
+        tap_positions: Number of tap positions, evenly spaced from tap_min to
+            tap_max and both included, so at least 2 (default: None). See
+            :attr:`tap_step`. Filled from ``NTP`` of PSS/E RAW.
         order: Position among the elements of this type in a System, smallest
             first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
@@ -147,8 +156,11 @@ class Branch:
     is_xfmr: bool | None = None
     reg_control_mode: str | None = None
     reg_target_voltage_pu: VoltagePu | None = None
+    reg_voltage_max: VoltagePu | None = None
+    reg_voltage_min: VoltagePu | None = None
     tap_max: Ratio | None = None
     tap_min: Ratio | None = None
+    tap_positions: int | None = None
     order: float | None = None
     name: str | None = None
     tags: Sequence[str] = ()
@@ -160,7 +172,8 @@ class Branch:
         Raises:
             ValueError: If id violates the identifier character set, if a
                 number is not possible in its unit, if
-                status is not 0 or 1, or if tap_ratio is zero.
+                status is not 0 or 1, if tap_ratio is zero, or if
+                tap_positions is not a whole number of at least 2.
         """
         validate_id(self.id, "Branch")
         validate_order(self.order)
@@ -172,6 +185,29 @@ class Branch:
             )
         if self.tap_ratio == 0.0:
             raise ValueError("tap_ratio cannot be zero.")
+        positions = self.tap_positions
+        if positions is not None and (type(positions) is not int or positions < 2):
+            raise ValueError(
+                f"Invalid tap_positions: {positions!r}. Must be a whole number of at least 2."
+            )
+
+    @property
+    def tap_step(self) -> float | None:
+        """Change of the ratio from one tap position to the next.
+
+        Returns:
+            The step, or None unless tap_min, tap_max and tap_positions are all given.
+
+        Example:
+            >>> from psforge_grid.models import Branch
+            >>> xfmr = Branch("BR1", "B1", "B2", r_pu=0.0, x_pu=0.1, is_xfmr=True,
+            ...     tap_min=0.9, tap_max=1.1, tap_positions=33)
+            >>> round(xfmr.tap_step, 6)
+            0.00625
+        """
+        if self.tap_min is None or self.tap_max is None or self.tap_positions is None:
+            return None
+        return (self.tap_max - self.tap_min) / (self.tap_positions - 1)
 
     @property
     def is_transformer(self) -> bool:
@@ -296,6 +332,19 @@ class Branch:
         if self.is_transformer:
             shift_deg = self.shift_angle * 180.0 / math.pi
             lines.append(f"  Tap: {self.tap_ratio:.4f}, Shift: {shift_deg:.2f}°")
+            if self.tap_step is not None:
+                lines.append(
+                    f"  Tap range: {self.tap_min:.4f} to {self.tap_max:.4f}, "
+                    f"{self.tap_positions} positions, step {self.tap_step:.5f}"
+                )
+        if self.reg_control_mode is not None:
+            bus = self.to_bus_id if self.reg_control_mode == "secondary" else self.from_bus_id
+            text = f"  Regulates: voltage of {bus}"
+            if self.reg_target_voltage_pu is not None:
+                text += f", target {self.reg_target_voltage_pu:.4f} pu"
+            if self.reg_voltage_min is not None and self.reg_voltage_max is not None:
+                text += f", band {self.reg_voltage_min:.4f} to {self.reg_voltage_max:.4f} pu"
+            lines.append(text)
 
         if self.rate_a is not None:
             lines.append(f"  Rating: {self.rate_a:.1f} MVA")

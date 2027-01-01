@@ -429,6 +429,7 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
         builder,
         ids,
         start_order=float(len(branches)) + 1.0,
+        revision=revision,
     )
     branches += transformers
     buses += star_buses
@@ -1227,6 +1228,7 @@ def _parse_transformer_data(
     builder: ParseReportBuilder,
     ids: IdPool,
     start_order: float = 1.0,
+    revision: int | None = None,
 ) -> tuple[list[Branch], list[Bus]]:
     """Parse TRANSFORMER DATA section (v34 format).
 
@@ -1254,6 +1256,7 @@ def _parse_transformer_data(
             branches, added buses get ``STAR{n}``.
         start_order: Order value for the first transformer; transformers
             continue the branch order sequence.
+        revision: REV from the header, or None if it states none.
 
     Returns:
         The transformers that could be read, as branches, and the buses added for
@@ -1272,7 +1275,7 @@ def _parse_transformer_data(
         line_no, text = cursor.current
         if text and not text.startswith("@"):
             try:
-                record = _read_transformer(cursor)
+                record = _read_transformer(cursor, revision)
                 star = None
                 if len(record.windings) == 3:
                     star_count += 1
@@ -1312,18 +1315,21 @@ class _TransformerRecord:
         header: Line 1, from I to STAT and beyond.
         impedance: Line 2.
         windings: Lines 3 and 4, and 5 if there are three windings.
+        is_v34: Whether a winding has 12 ratings, as in v34, and not 3.
     """
 
     header: list[str]
     impedance: list[str]
     windings: list[list[str]]
+    is_v34: bool
 
 
-def _read_transformer(cursor: _RecordLines) -> _TransformerRecord:
+def _read_transformer(cursor: _RecordLines, revision: int | None) -> _TransformerRecord:
     """Read the lines of one transformer, leaving the cursor on the last one.
 
     Args:
         cursor: Positioned on the first line of the record.
+        revision: REV from the header, or None if it states none.
 
     Raises:
         _RecordError: If I, J or K is missing or the block ends first.
@@ -1339,9 +1345,10 @@ def _read_transformer(cursor: _RecordLines) -> _TransformerRecord:
         raise _RecordError(f"record needs {line_count} lines but the block ends first")
 
     impedance = cursor.next_fields()
-    return _TransformerRecord(
-        header, impedance, [cursor.next_fields() for _ in range(winding_count)]
-    )
+    windings = [cursor.next_fields() for _ in range(winding_count)]
+    # Without a REV, the length tells: a winding has up to 17 fields in v33.
+    is_v34 = revision == 34 or (revision is None and len(windings[0]) > 17)
+    return _TransformerRecord(header, impedance, windings, is_v34)
 
 
 #: Said of a transformer whose impedance may be read differently by other tools.
@@ -1422,8 +1429,91 @@ def _two_winding_values(
         "mag_g": mag_g,
         "mag_b": mag_b,
         "is_xfmr": True,
+        **_tap_changer(
+            winding1,
+            record.is_v34,
+            cw,
+            from_kv,
+            {from_bus_id: "primary", to_bus_id: "secondary"},
+            ids,
+            notes,
+            other_ratio=ratio2,
+        ),
     }
     return values, notes
+
+
+def _tap_changer(
+    winding: list[str],
+    is_v34: bool,
+    cw: int,
+    base_kv: float,
+    sides: dict[str, str],
+    ids: IdPool,
+    notes: list[str],
+    other_ratio: float = 1.0,
+) -> dict[str, Any]:
+    """Read the tap range of one winding and the voltage it regulates.
+
+    The fields are ``COD, CONT, RMA, RMI, VMA, VMI, NTP``, after the ratings. Their
+    meaning was taken from the public documentation of two open-source readers
+    (the ``power_flow_data`` and ``powerio`` crates, accessed 2027-01-01):
+
+    - ``COD``: 0 fixed, 1 voltage, 2 reactive flow, 3 and above something else;
+      negative if the automatic adjustment is switched off.
+    - ``CONT``: number of the controlled bus, with a sign that matters only for a
+      bus that is not an end of the transformer.
+    - ``RMA``, ``RMI``: highest and lowest ratio, in the unit ``CW`` gives.
+    - ``VMA``, ``VMI``: voltage band of the controlled bus [p.u.].
+    - ``NTP``: number of tap positions.
+
+    The file states a band and no target, so ``reg_target_voltage_pu`` stays None.
+
+    Args:
+        winding: WINDV, NOMV, ...
+        is_v34: Whether there are 12 ratings and not 3.
+        cw: CW.
+        base_kv: Base voltage [kV] of the bus of this winding.
+        sides: ``reg_control_mode`` for each bus that can be expressed, by ``Bus.id``.
+        ids: Id pool of this parse run.
+        notes: Receives what to note in the report.
+        other_ratio: Ratio of the other winding, which the branch has no field for.
+
+    Returns:
+        The :class:`Branch` fields that the record states.
+    """
+    first = 15 if is_v34 else 6
+    code = _optional_int(winding, first, 0)
+    positions = _optional_int(winding, first + 6, 33 if code else 0)
+    values: dict[str, Any] = {}
+
+    # A fixed tap without a number of positions has placeholders for its limits.
+    if abs(code) <= 2 and (code or positions >= 2):
+        for name, index, default in (("tap_max", 2, 1.1), ("tap_min", 3, 0.9)):
+            limit = _optional_number(winding, first + index, default if cw != 2 else 0.0)
+            if limit != 0.0:
+                nominal_kv = _optional_positive(winding, 1) or base_kv
+                values[name] = turns_ratio(limit, cw, nominal_kv, base_kv) / other_ratio
+        values["tap_positions"] = positions if positions >= 2 else None
+
+    if code == 1:
+        bus_number = abs(_optional_int(winding, first + 1, 0))
+        side = sides.get(ids.bus_ref(bus_number)) if bus_number else None
+        if side is None:
+            notes.append(
+                "regulate the voltage of a bus that is not at either of their ends (CONT). This "
+                "is not read: their ratio stays as written"
+            )
+        else:
+            values["reg_control_mode"] = side
+            values["reg_voltage_max"] = _optional_number(winding, first + 4, 1.1)
+            values["reg_voltage_min"] = _optional_number(winding, first + 5, 0.9)
+    elif code > 1:
+        notes.append(
+            "regulate a power flow (COD other than 1). This is not read: their ratio and angle "
+            "stay as written"
+        )
+    return values
 
 
 def _winding_ratio(winding: list[str], code: int, base_kv: float) -> float:
@@ -1592,6 +1682,7 @@ def _three_winding_values(
                 "mag_g": mag_g,
                 "mag_b": mag_b,
                 "is_xfmr": True,
+                **_tap_changer(winding, record.is_v34, cw, bus_kv, {bus_id: "primary"}, ids, notes),
             }
         )
     if any(abs(z) < 1e-9 for z in star_impedances):

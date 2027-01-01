@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a per-unit value: `p_gen` is on the system MVA base, `xdpp_pu` on the machine
   MVA base. Useful for the column comments of a database table. The values
   themselves are still plain floats, and no field was renamed.
+- **The tap changer of a RAW transformer is read**: the range (`tap_min`, `tap_max`),
+  the number of positions (new field `tap_positions`), the bus whose voltage it
+  regulates (`reg_control_mode`) and the voltage band (new fields `reg_voltage_min`,
+  `reg_voltage_max`). They were ignored, and the RAW writer replaced them with fixed
+  values; it now writes them. `Branch.tap_step` is the change of the ratio per
+  position. RAW states no target voltage, so `reg_target_voltage_pu` stays None. A
+  transformer that regulates another bus or a power flow gives a warning.
 
 ### Changed
 
