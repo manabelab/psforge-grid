@@ -264,6 +264,32 @@ class TestValidateCommand:
         # Result depends on data quality - just check it doesn't crash
         assert result.exit_code in (0, 1)  # Either pass or fail based on data
 
+    @pytest.mark.parametrize("output_format", ["table", "json", "summary"])
+    @pytest.mark.filterwarnings("ignore::psforge_grid.io.errors.ValidationWarning")
+    def test_exit_code_is_1_when_validation_fails(self, tmp_path: Path, output_format: str) -> None:
+        """A script sees the failure whichever format it asks for."""
+        path = tmp_path / "broken.psfg.json"
+        System(
+            buses=[Bus("B1", bus_type=3)], loads=[Load("LD1", bus_id="B99", p_load=0.1)]
+        ).to_json(path)
+
+        result = runner.invoke(app, ["validate", str(path), "-f", output_format])
+
+        assert result.exit_code == 1
+        assert "FAILED" in result.stdout
+        assert "LD1" in result.stdout
+
+    @pytest.mark.parametrize("output_format", ["table", "json", "summary"])
+    def test_exit_code_is_0_with_warnings_only(self, tmp_path: Path, output_format: str) -> None:
+        """A missing slack bus is a warning, so the validation passes."""
+        path = tmp_path / "no_slack.psfg.json"
+        System(buses=[Bus("B1", bus_type=1)]).to_json(path)
+
+        result = runner.invoke(app, ["validate", str(path), "-f", output_format])
+
+        assert result.exit_code == 0
+        assert "slack" in result.stdout
+
 
 class TestVersionAndHelp:
     """Tests for version and help commands."""
