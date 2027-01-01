@@ -24,14 +24,16 @@ Example:
 
 from __future__ import annotations
 
-import copy
 import operator
 import re
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from psforge_grid.models import Branch, Bus, Load
 
 import typer
@@ -702,8 +704,8 @@ def diff(
 
 
 def _diff_buses(
-    buses_a: list[Bus],
-    buses_b: list[Bus],
+    buses_a: Sequence[Bus],
+    buses_b: Sequence[Bus],
 ) -> list[dict[str, Any]]:
     """Compute per-bus differences between two systems.
 
@@ -742,8 +744,8 @@ def _diff_buses(
 
 
 def _diff_branches(
-    branches_a: list[Branch],
-    branches_b: list[Branch],
+    branches_a: Sequence[Branch],
+    branches_b: Sequence[Branch],
 ) -> list[dict[str, Any]]:
     """Compute per-branch differences between two systems.
 
@@ -793,8 +795,8 @@ def _diff_branches(
 
 
 def _diff_loads(
-    loads_a: list[Load],
-    loads_b: list[Load],
+    loads_a: Sequence[Load],
+    loads_b: Sequence[Load],
 ) -> list[dict[str, Any]]:
     """Compute per-load differences between two systems.
 
@@ -996,20 +998,20 @@ def _apply_element_id_filter(
         element_id: The unified element id to filter by (e.g. "B1").
 
     Returns:
-        A deep copy of the system with only matching elements.
+        A new system with only the matching elements.
     """
-    filtered = copy.deepcopy(system)
+    filtered: dict[str, Any] = {}
 
     if element == ElementType.buses or element == ElementType.all:
-        filtered.buses = [b for b in system.buses if b.id == element_id]
+        filtered["buses"] = [b for b in system.buses if b.id == element_id]
     if element == ElementType.branches or element == ElementType.all:
-        filtered.branches = [b for b in system.branches if b.id == element_id]
+        filtered["branches"] = [b for b in system.branches if b.id == element_id]
     if element == ElementType.generators or element == ElementType.all:
-        filtered.generators = [g for g in system.generators if element_id in (g.id, g.bus_id)]
+        filtered["generators"] = [g for g in system.generators if element_id in (g.id, g.bus_id)]
     if element == ElementType.loads or element == ElementType.all:
-        filtered.loads = [ld for ld in system.loads if element_id in (ld.id, ld.bus_id)]
+        filtered["loads"] = [ld for ld in system.loads if element_id in (ld.id, ld.bus_id)]
 
-    return filtered
+    return replace(system, **filtered)
 
 
 def _apply_where_filter(
@@ -1023,22 +1025,24 @@ def _apply_where_filter(
     """
     field, op_str, value_str = _parse_where(where)
 
-    filtered = copy.deepcopy(system)
+    filtered: dict[str, Any] = {}
 
     if element == ElementType.buses or element == ElementType.all:
-        filtered.buses = [b for b in system.buses if _matches_where(b, field, op_str, value_str)]
+        filtered["buses"] = [b for b in system.buses if _matches_where(b, field, op_str, value_str)]
     if element == ElementType.branches or element == ElementType.all:
-        filtered.branches = [
+        filtered["branches"] = [
             b for b in system.branches if _matches_where(b, field, op_str, value_str)
         ]
     if element == ElementType.generators or element == ElementType.all:
-        filtered.generators = [
+        filtered["generators"] = [
             g for g in system.generators if _matches_where(g, field, op_str, value_str)
         ]
     if element == ElementType.loads or element == ElementType.all:
-        filtered.loads = [ld for ld in system.loads if _matches_where(ld, field, op_str, value_str)]
+        filtered["loads"] = [
+            ld for ld in system.loads if _matches_where(ld, field, op_str, value_str)
+        ]
 
-    return filtered
+    return replace(system, **filtered)
 
 
 # =========================================================================

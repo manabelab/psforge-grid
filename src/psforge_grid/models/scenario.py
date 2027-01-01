@@ -447,16 +447,8 @@ def _apply_modifications(
         ValueError: If target is invalid, no elements match, or a new value is
             not one the element accepts.
     """
-    target_map: dict[str, list[Any]] = {
-        "buses": system.buses,
-        "branches": system.branches,
-        "generators": system.generators,
-        "loads": system.loads,
-        "shunts": system.shunts,
-    }
-
     for mod in modifications:
-        elements = target_map[mod.target]
+        elements = list(getattr(system, mod.target))
         matched = False
 
         for index, element in enumerate(elements):
@@ -478,3 +470,4 @@ def _apply_modifications(
 
         if not matched and mod.match:
             raise ValueError(f"No {mod.target} matched criteria: {mod.match}")
+        system._set_elements(mod.target, elements)
