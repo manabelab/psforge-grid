@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from psforge_grid.models.enums import VoltageStatus
 
 if TYPE_CHECKING:
-    from psforge_grid.models import System
+    from psforge_grid.models import GeneratorCost, System
 
 
 class OutputFormat(Enum):
@@ -118,6 +118,50 @@ class IFormatter(ABC):
         Returns:
             Formatted string output
         """
+
+    @abstractmethod
+    def format_shunts(self, system: System) -> str:
+        """Format shunt information.
+
+        Args:
+            system: System object containing shunts
+
+        Returns:
+            Formatted string output
+        """
+
+    @abstractmethod
+    def format_generator_costs(self, system: System) -> str:
+        """Format generator cost information.
+
+        Args:
+            system: System object containing generator costs
+
+        Returns:
+            Formatted string output
+        """
+
+    def format_all(self, system: System) -> str:
+        """Format every element type, one part after the other.
+
+        Args:
+            system: System object
+
+        Returns:
+            Formatted string output
+        """
+        return "\n\n".join(self._parts(system))
+
+    def _parts(self, system: System) -> list[str]:
+        """Format each element type on its own."""
+        return [
+            self.format_buses(system),
+            self.format_branches(system),
+            self.format_generators(system),
+            self.format_loads(system),
+            self.format_shunts(system),
+            self.format_generator_costs(system),
+        ]
 
 
 class TableFormatter(IFormatter):
@@ -317,6 +361,57 @@ class TableFormatter(IFormatter):
             console.print(table)
         return str(capture.get())
 
+    def format_shunts(self, system: System) -> str:
+        """Format shunt list as a table."""
+        from rich.console import Console
+        from rich.table import Table
+
+        console = Console(force_terminal=False, width=100)
+
+        table = Table(title="Shunt Data")
+        table.add_column("Bus", style="cyan", justify="right")
+        table.add_column("ID", style="cyan")
+        table.add_column("G [pu]", style="green", justify="right")
+        table.add_column("B [pu]", style="green", justify="right")
+        table.add_column("Status", style="magenta")
+
+        for shunt in system.shunts:
+            status = "In-Service" if shunt.status == 1 else "Out-of-Service"
+            table.add_row(shunt.bus_id, shunt.id, f"{shunt.g_pu:.5f}", f"{shunt.b_pu:.5f}", status)
+
+        with console.capture() as capture:
+            console.print(table)
+        return str(capture.get())
+
+    def format_generator_costs(self, system: System) -> str:
+        """Format generator cost list as a table."""
+        from rich.console import Console
+        from rich.table import Table
+
+        console = Console(force_terminal=False, width=100)
+
+        table = Table(title="Generator Cost Data")
+        table.add_column("Generator", style="cyan", justify="right")
+        table.add_column("ID", style="cyan")
+        table.add_column("Model", style="yellow")
+        table.add_column("Coefficients", style="green")
+        table.add_column("Startup [$]", style="green", justify="right")
+        table.add_column("Shutdown [$]", style="green", justify="right")
+
+        for cost in system.generator_costs:
+            table.add_row(
+                cost.generator_id,
+                cost.id,
+                _cost_model_name(cost),
+                ", ".join(f"{c:g}" for c in cost.coefficients),
+                f"{cost.startup:.2f}",
+                f"{cost.shutdown:.2f}",
+            )
+
+        with console.capture() as capture:
+            console.print(table)
+        return str(capture.get())
+
 
 class JsonFormatter(IFormatter):
     """JSON formatter for machine-readable output and LLM processing."""
@@ -426,6 +521,43 @@ class JsonFormatter(IFormatter):
             )
         return json.dumps({"loads": loads}, indent=2)
 
+    def format_shunts(self, system: System) -> str:
+        """Format shunt list as JSON."""
+        shunts = [
+            {
+                "id": shunt.id,
+                "bus_id": shunt.bus_id,
+                "g_pu": round(shunt.g_pu, 6),
+                "b_pu": round(shunt.b_pu, 6),
+                "in_service": shunt.status == 1,
+            }
+            for shunt in system.shunts
+        ]
+        return json.dumps({"shunts": shunts}, indent=2)
+
+    def format_generator_costs(self, system: System) -> str:
+        """Format generator cost list as JSON."""
+        costs = [
+            {
+                "id": cost.id,
+                "generator_id": cost.generator_id,
+                "model": cost.model,
+                "model_name": _cost_model_name(cost),
+                "coefficients": list(cost.coefficients),
+                "startup": cost.startup,
+                "shutdown": cost.shutdown,
+            }
+            for cost in system.generator_costs
+        ]
+        return json.dumps({"generator_costs": costs}, indent=2)
+
+    def format_all(self, system: System) -> str:
+        """Format every element type as one JSON object."""
+        data: dict[str, object] = {}
+        for part in self._parts(system):
+            data.update(json.loads(part))
+        return json.dumps(data, indent=2)
+
 
 class SummaryFormatter(IFormatter):
     """Compact summary formatter optimized for LLM token efficiency.
@@ -490,6 +622,26 @@ class SummaryFormatter(IFormatter):
             status = "ON" if load.is_in_service else "OFF"
             lines.append(
                 f"  Bus {load.bus_id}: P={load.p_load:.3f}, Q={load.q_load:.3f} pu [{status}]"
+            )
+        return "\n".join(lines)
+
+    def format_shunts(self, system: System) -> str:
+        """Format shunts as compact list."""
+        lines = [f"Shunts ({len(system.shunts)}):"]
+        for shunt in system.shunts:
+            status = "ON" if shunt.status == 1 else "OFF"
+            lines.append(
+                f"  Bus {shunt.bus_id}: G={shunt.g_pu:.4f}, B={shunt.b_pu:.4f} pu [{status}]"
+            )
+        return "\n".join(lines)
+
+    def format_generator_costs(self, system: System) -> str:
+        """Format generator costs as compact list."""
+        lines = [f"Generator costs ({len(system.generator_costs)}):"]
+        for cost in system.generator_costs:
+            coefficients = ", ".join(f"{c:g}" for c in cost.coefficients)
+            lines.append(
+                f"  Generator {cost.generator_id}: {_cost_model_name(cost)} ({coefficients})"
             )
         return "\n".join(lines)
 
@@ -570,6 +722,33 @@ class CsvFormatter(IFormatter):
                 f"{load.id},{load.bus_id},{load_id},{load.p_load:.4f},{load.q_load:.4f},{in_service}"
             )
         return "\n".join(lines)
+
+    def format_shunts(self, system: System) -> str:
+        """Format shunts as CSV."""
+        lines = ["id,bus_id,shunt_id,g_pu,b_pu,in_service"]
+        for shunt in system.shunts:
+            in_service = 1 if shunt.status == 1 else 0
+            lines.append(
+                f"{shunt.id},{shunt.bus_id},{shunt.shunt_id or ''},"
+                f"{shunt.g_pu:.6f},{shunt.b_pu:.6f},{in_service}"
+            )
+        return "\n".join(lines)
+
+    def format_generator_costs(self, system: System) -> str:
+        """Format generator costs as CSV, with the coefficients in one column."""
+        lines = ["id,generator_id,model,startup,shutdown,coefficients"]
+        for cost in system.generator_costs:
+            coefficients = " ".join(str(c) for c in cost.coefficients)
+            lines.append(
+                f"{cost.id},{cost.generator_id},{cost.model},"
+                f"{cost.startup},{cost.shutdown},{coefficients}"
+            )
+        return "\n".join(lines)
+
+
+def _cost_model_name(cost: GeneratorCost) -> str:
+    """Name the kind of cost function, which decides what the coefficients mean."""
+    return "polynomial" if cost.is_polynomial else "piecewise linear"
 
 
 def get_formatter(format_type: OutputFormat | str) -> IFormatter:
