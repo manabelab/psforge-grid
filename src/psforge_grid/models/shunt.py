@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from psforge_grid.models.identity import freeze_sequence, validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,8 @@ class Shunt:
         num_steps: Number of switchable steps (default: None).
             None means the source format did not provide this information
             or the shunt is a fixed (non-switched) device.
-        order: Sort/display order (default: None). Parsers assign the
+        order: Position among the elements of this type in a System, smallest
+            first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
         name: Shunt name (optional, free text)
         tags: Attribute/grouping tags. Hierarchies use the ``"key:value"``
@@ -88,6 +89,7 @@ class Shunt:
                 status is not 0 or 1.
         """
         validate_id(self.id, "Shunt")
+        validate_order(self.order)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(

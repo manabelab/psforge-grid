@@ -5,7 +5,7 @@ Generator, Load, Shunt, GeneratorCost) carries a common identity layer:
 
 - ``id``: unique string identifier (``^[A-Za-z0-9_]+$``, unique across the
   whole system, all element types combined)
-- ``order``: optional float defining display/sort order
+- ``order``: optional float defining the position among elements of one type
 - ``name``: optional human-readable name (free text)
 - ``tags``: list of attribute/grouping tags
 
@@ -22,6 +22,7 @@ Tag convention:
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable
 
@@ -54,6 +55,27 @@ def validate_id(id_: str, owner: str) -> None:
             f"Invalid {owner} id: {id_!r}. Identifiers must match [A-Za-z0-9_]+ "
             "(ASCII letters, digits, underscore; e.g. 'B1', 'BR1')."
         )
+
+
+def validate_order(order: object) -> None:
+    """Check that an ``order`` value can be sorted by.
+
+    Args:
+        order: Value to check. None means "after the elements that have one".
+
+    Raises:
+        ValueError: If it is neither None nor a number, or if it is NaN.
+
+    Example:
+        >>> from psforge_grid.models.identity import validate_order
+        >>> validate_order(1.5)
+        >>> validate_order("first")
+        Traceback (most recent call last):
+        ...
+        ValueError: Invalid order: 'first'. Must be a number or None.
+    """
+    if order is not None and (not isinstance(order, int | float) or math.isnan(order)):
+        raise ValueError(f"Invalid order: {order!r}. Must be a number or None.")
 
 
 def freeze_sequence(element: object, name: str) -> None:
