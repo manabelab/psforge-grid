@@ -56,6 +56,8 @@ rewired — and `order` carries the same file position as a float.
 - `System.change_id(old, new)` — change one id and every reference to it.
 - `System.add_tags(id, *tags)` and `System.remove_tags(id, *tags)` — change some
   tags of an element and keep the others.
+- `System.find_by_tags(*tags, kind=None)` — the elements that have all of the tags,
+  on themselves or on a bus they are connected to.
 - `System.remove(*ids)` — remove elements of any type, all of them or none. It
   refuses while an element that stays refers to one that would go.
 - `System.add_generator_cost(cost)` — checks the id and the generator first.
