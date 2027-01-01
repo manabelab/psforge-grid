@@ -24,20 +24,22 @@ Example:
 
 from __future__ import annotations
 
+import math
 import operator
 import re
-from dataclasses import replace
+from dataclasses import fields, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Collection, Sequence
 
-    from psforge_grid.models import Branch, Bus, Load
+    from psforge_grid.models.system import Element
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from psforge_grid.cli.formatters import (
     OutputFormat,
@@ -58,6 +60,15 @@ console = Console()
 error_console = Console(stderr=True)
 
 
+def _print_plain(text: str) -> None:
+    """Print finished output exactly as it is.
+
+    ``console.print`` would break lines at the terminal width and read
+    ``[...]`` in names as markup, which leaves JSON and CSV unreadable.
+    """
+    typer.echo(text)
+
+
 class ElementType(str, Enum):
     """Element types for the show command."""
 
@@ -65,6 +76,8 @@ class ElementType(str, Enum):
     branches = "branches"
     generators = "generators"
     loads = "loads"
+    shunts = "shunts"
+    generator_costs = "generator_costs"
     all = "all"
 
 
@@ -201,7 +214,7 @@ def info(
             if verbose >= 1:
                 console.print(f"[dim]Output written to: {output}[/dim]")
         else:
-            console.print(result)
+            _print_plain(result)
 
     except FileNotFoundError:
         error_console.print(f"[red]Error:[/red] File not found: {input_file}")
@@ -231,7 +244,10 @@ def show(
     element: Annotated[
         ElementType,
         typer.Argument(
-            help="Element type to display: buses, branches, generators, loads, or all.",
+            help=(
+                "Element type to display: buses, branches, generators, loads, "
+                "shunts, generator_costs, or all."
+            ),
         ),
     ],
     element_id: Annotated[
@@ -239,8 +255,8 @@ def show(
         typer.Argument(
             help=(
                 "Specific element to show, by unified element id "
-                "(e.g. B1, BR3, G1). Buses also match on their id; "
-                "generators/loads also match on their bus_id."
+                "(e.g. B1, BR3, G1). Generators, loads and shunts also match on "
+                "their bus_id, and generator costs on their generator_id."
             ),
         ),
     ] = None,
@@ -252,6 +268,17 @@ def show(
             help=(
                 "Filter expression. Examples: 'v_magnitude<0.95', "
                 "'bus_type==3', 'x_pu>0.1', 'status!=1'."
+            ),
+        ),
+    ] = None,
+    tag: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--tag",
+            "-t",
+            help=(
+                "Show only elements with this tag, on the element itself or on a bus "
+                "it is connected to. Repeat the option to require several tags."
             ),
         ),
     ] = None,
@@ -283,8 +310,8 @@ def show(
 ) -> None:
     """Display detailed information about specific elements.
 
-    Shows detailed data for buses, branches, generators, or loads.
-    Input format is auto-detected from file extension.
+    Shows detailed data for buses, branches, generators, loads, shunts, or
+    generator costs. Input format is auto-detected from file extension.
 
     Examples:
 
@@ -293,6 +320,8 @@ def show(
         $ psforge-grid show case14.m branches -f json
 
         $ psforge-grid show ieee14.raw generators -f csv
+
+        $ psforge-grid show japan.psfg.json loads --tag area:kansai
     """
     try:
         # Validate format
@@ -311,7 +340,13 @@ def show(
 
         system = System.from_file(input_file)
 
-        # Apply element_id filter first (before --where)
+        # Tags first: an element can have the tag through its bus, so the
+        # search needs the whole system.
+        if tag:
+            tagged = {e.id for e in system.find_by_tags(*tag)}
+            system = _keep_elements(system, element, lambda e: e.id in tagged)
+
+        # Apply element_id filter before --where
         if element_id is not None:
             system = _apply_element_id_filter(system, element, element_id)
 
@@ -330,17 +365,12 @@ def show(
             result = formatter.format_generators(system)
         elif element == ElementType.loads:
             result = formatter.format_loads(system)
+        elif element == ElementType.shunts:
+            result = formatter.format_shunts(system)
+        elif element == ElementType.generator_costs:
+            result = formatter.format_generator_costs(system)
         else:  # all
-            parts = [
-                formatter.format_buses(system),
-                "",
-                formatter.format_branches(system),
-                "",
-                formatter.format_generators(system),
-                "",
-                formatter.format_loads(system),
-            ]
-            result = "\n".join(parts)
+            result = formatter.format_all(system)
 
         # Output
         if output:
@@ -348,7 +378,7 @@ def show(
             if verbose >= 1:
                 console.print(f"[dim]Output written to: {output}[/dim]")
         else:
-            console.print(result)
+            _print_plain(result)
 
     except FileNotFoundError:
         error_console.print(f"[red]Error:[/red] File not found: {input_file}")
@@ -445,7 +475,7 @@ def validate(
             )
             # soft_wrap stops rich from line-wrapping long messages, which
             # inserts newlines mid-string and makes the JSON unparseable.
-            console.print(result, soft_wrap=True)
+            _print_plain(result)
         elif format.lower() == "summary":
             errors = [i for i in issues if i["level"] == "error"]
             warnings = [i for i in issues if i["level"] == "warning"]
@@ -641,7 +671,7 @@ def describe(
                 format=format,
             )
 
-        console.print(result)
+        _print_plain(result)
 
     except Exception as e:
         error_console.print(f"[red]Error:[/red] {e}")
@@ -677,6 +707,9 @@ def diff(
 ) -> None:
     """Compare two power system data files and show differences.
 
+    Elements are matched by id, and every field of every element type is
+    compared, as are the fields of the system itself.
+
     Useful for N-1 analysis, scenario comparison, and change tracking.
 
     Examples:
@@ -694,7 +727,7 @@ def diff(
         if format.lower() == "json":
             import json
 
-            console.print(json.dumps(differences, indent=2))
+            _print_plain(json.dumps(differences, indent=2, ensure_ascii=False))
         else:
             _print_diff_text(differences)
 
@@ -703,139 +736,93 @@ def diff(
         raise typer.Exit(1) from None
 
 
-def _diff_buses(
-    buses_a: Sequence[Bus],
-    buses_b: Sequence[Bus],
-) -> list[dict[str, Any]]:
-    """Compute per-bus differences between two systems.
+#: System fields that hold elements, with the name one element has in the output.
+_ELEMENT_NAMES = {
+    "buses": "bus",
+    "branches": "branch",
+    "generators": "generator",
+    "loads": "load",
+    "shunts": "shunt",
+    "generator_costs": "generator_cost",
+}
+
+
+def _same_value(a: Any, b: Any) -> bool:
+    """Compare two field values, allowing only for floating-point rounding.
+
+    The tolerance is relative: an absolute one would hide a real change of a
+    small value, such as a resistance of 1e-7 pu that doubles.
+    """
+    if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
+        return len(a) == len(b) and all(map(_same_value, a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        try:
+            return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+        except TypeError:  # one of them is None
+            return False
+    return bool(a == b)
+
+
+def _diff_fields(a: Any, b: Any, skip: Collection[str] = ()) -> dict[str, Any]:
+    """Return the fields of two dataclass objects that differ.
+
+    Going through ``dataclasses.fields`` keeps the comparison complete when a
+    field is added to a class later.
 
     Args:
-        buses_a: Buses from the base system.
-        buses_b: Buses from the modified system.
+        a: The object from the base system.
+        b: The object from the modified system, of the same class.
+        skip: Names of fields not to compare.
+
+    Returns:
+        ``{field: {"base": value, "modified": value}}``
+    """
+    return {
+        f.name: {"base": getattr(a, f.name), "modified": getattr(b, f.name)}
+        for f in fields(a)
+        if f.name not in skip and not _same_value(getattr(a, f.name), getattr(b, f.name))
+    }
+
+
+def _diff_elements(
+    name: str, elements_a: Sequence[Element], elements_b: Sequence[Element]
+) -> list[dict[str, Any]]:
+    """Compute the differences between the elements of one type, matched by id.
+
+    Args:
+        name: What one element is called in the output, such as ``"bus"``.
+        elements_a: Elements from the base system.
+        elements_b: Elements from the modified system.
 
     Returns:
         List of change dicts with keys: type, id, action, and optionally fields.
     """
     changes: list[dict[str, Any]] = []
-    map_a = {b.id: b for b in buses_a}
-    map_b = {b.id: b for b in buses_b}
+    map_a = {e.id: e for e in elements_a}
+    map_b = {e.id: e for e in elements_b}
 
-    for bus_id in sorted(set(map_a) | set(map_b)):
-        if bus_id not in map_a:
-            changes.append({"type": "bus", "id": bus_id, "action": "added"})
-        elif bus_id not in map_b:
-            changes.append({"type": "bus", "id": bus_id, "action": "removed"})
-        else:
-            ba, bb = map_a[bus_id], map_b[bus_id]
-            field_changes: dict[str, Any] = {}
-            if ba.bus_type != bb.bus_type:
-                field_changes["bus_type"] = {"base": ba.bus_type, "modified": bb.bus_type}
-            if abs(ba.v_magnitude - bb.v_magnitude) > 1e-6:
-                field_changes["v_magnitude"] = {
-                    "base": round(ba.v_magnitude, 6),
-                    "modified": round(bb.v_magnitude, 6),
-                }
-            if field_changes:
-                changes.append(
-                    {"type": "bus", "id": bus_id, "action": "changed", "fields": field_changes}
-                )
-
+    for id_ in map_a | map_b:  # file order, with the added ones last
+        if id_ not in map_a:
+            changes.append({"type": name, "id": id_, "action": "added"})
+        elif id_ not in map_b:
+            changes.append({"type": name, "id": id_, "action": "removed"})
+        elif changed := _diff_fields(map_a[id_], map_b[id_]):
+            changes.append({"type": name, "id": id_, "action": "changed", "fields": changed})
     return changes
 
 
-def _diff_branches(
-    branches_a: Sequence[Branch],
-    branches_b: Sequence[Branch],
-) -> list[dict[str, Any]]:
-    """Compute per-branch differences between two systems.
-
-    Args:
-        branches_a: Branches from the base system.
-        branches_b: Branches from the modified system.
-
-    Returns:
-        List of change dicts with keys: type, id, action, and optionally fields.
-    """
-    changes: list[dict[str, Any]] = []
-    map_a = {b.id: b for b in branches_a}
-    map_b = {b.id: b for b in branches_b}
-
-    for br_key in sorted(set(map_a) | set(map_b)):
-        label = br_key
-        if br_key not in map_a:
-            changes.append({"type": "branch", "id": label, "action": "added"})
-        elif br_key not in map_b:
-            changes.append({"type": "branch", "id": label, "action": "removed"})
-        else:
-            br_a, br_b = map_a[br_key], map_b[br_key]
-            field_changes: dict[str, Any] = {}
-            if br_a.status != br_b.status:
-                field_changes["status"] = {"base": br_a.status, "modified": br_b.status}
-            if abs(br_a.r_pu - br_b.r_pu) > 1e-6:
-                field_changes["r_pu"] = {
-                    "base": round(br_a.r_pu, 6),
-                    "modified": round(br_b.r_pu, 6),
-                }
-            if abs(br_a.x_pu - br_b.x_pu) > 1e-6:
-                field_changes["x_pu"] = {
-                    "base": round(br_a.x_pu, 6),
-                    "modified": round(br_b.x_pu, 6),
-                }
-            if abs(br_a.tap_ratio - br_b.tap_ratio) > 1e-6:
-                field_changes["tap_ratio"] = {
-                    "base": round(br_a.tap_ratio, 6),
-                    "modified": round(br_b.tap_ratio, 6),
-                }
-            if field_changes:
-                changes.append(
-                    {"type": "branch", "id": label, "action": "changed", "fields": field_changes}
-                )
-
-    return changes
-
-
-def _diff_loads(
-    loads_a: Sequence[Load],
-    loads_b: Sequence[Load],
-) -> list[dict[str, Any]]:
-    """Compute per-load differences between two systems.
-
-    Args:
-        loads_a: Loads from the base system.
-        loads_b: Loads from the modified system.
-
-    Returns:
-        List of change dicts with keys: type, id, action, and optionally fields.
-    """
-    changes: list[dict[str, Any]] = []
-    map_a = {ld.id: ld for ld in loads_a}
-    map_b = {ld.id: ld for ld in loads_b}
-
-    for ld_key in sorted(set(map_a) | set(map_b)):
-        label = ld_key
-        if ld_key not in map_a:
-            changes.append({"type": "load", "id": label, "action": "added"})
-        elif ld_key not in map_b:
-            changes.append({"type": "load", "id": label, "action": "removed"})
-        else:
-            ld_a, ld_b = map_a[ld_key], map_b[ld_key]
-            field_changes: dict[str, Any] = {}
-            if abs(ld_a.p_load - ld_b.p_load) > 1e-6:
-                field_changes["p_load"] = {
-                    "base": round(ld_a.p_load, 4),
-                    "modified": round(ld_b.p_load, 4),
-                }
-            if abs(ld_a.q_load - ld_b.q_load) > 1e-6:
-                field_changes["q_load"] = {
-                    "base": round(ld_a.q_load, 4),
-                    "modified": round(ld_b.q_load, 4),
-                }
-            if field_changes:
-                changes.append(
-                    {"type": "load", "id": label, "action": "changed", "fields": field_changes}
-                )
-
-    return changes
+def _diff_system_fields(sys_a: System, sys_b: System) -> dict[str, Any]:
+    """Compare what belongs to the system itself, such as ``base_mva`` and ``case_time``."""
+    # parse_report says how the file was read, not what the system is.
+    changed = _diff_fields(sys_a, sys_b, skip={*_ELEMENT_NAMES, "parse_report"})
+    for name in ("diagram_schematic", "diagram_geographic"):
+        if name in changed:  # hundreds of coordinates; say only that they differ
+            old, new = changed[name]["base"], changed[name]["modified"]
+            changed[name] = {
+                "base": old and "layout",
+                "modified": new and ("different layout" if old else "layout"),
+            }
+    return changed
 
 
 def _compute_diff(
@@ -862,6 +849,7 @@ def _compute_diff(
         "generators": (sys_a.num_generators, sys_b.num_generators),
         "loads": (sys_a.num_loads, sys_b.num_loads),
         "shunts": (sys_a.num_shunts, sys_b.num_shunts),
+        "generator_costs": (sys_a.num_generator_costs, sys_b.num_generator_costs),
     }
 
     for comp, (count_a, count_b) in counts.items():
@@ -889,10 +877,14 @@ def _compute_diff(
             "modified_q_pu": round(q_load_b, 4),
         }
 
-    # Delegate element-level diffs to helpers
-    diff["changes"].extend(_diff_buses(sys_a.buses, sys_b.buses))
-    diff["changes"].extend(_diff_branches(sys_a.branches, sys_b.branches))
-    diff["changes"].extend(_diff_loads(sys_a.loads, sys_b.loads))
+    if system_fields := _diff_system_fields(sys_a, sys_b):
+        diff["changes"].append(
+            {"type": "system", "id": sys_a.id, "action": "changed", "fields": system_fields}
+        )
+    for attribute, name in _ELEMENT_NAMES.items():
+        diff["changes"] += _diff_elements(
+            name, getattr(sys_a, attribute), getattr(sys_b, attribute)
+        )
 
     diff["summary"]["total_changes"] = len(diff["changes"])
     return diff
@@ -917,18 +909,19 @@ def _print_diff_text(differences: dict[str, Any]) -> None:
     for change in differences["changes"]:
         action = change["action"]
         elem_type = change["type"]
-        elem_id = change["id"]
+        label = elem_type if change["id"] is None else f"{elem_type} {change['id']}"
 
         if action == "added":
-            console.print(f"  [green]+ {elem_type} {elem_id}[/green]")
+            console.print(f"  [green]+ {label}[/green]")
         elif action == "removed":
-            console.print(f"  [red]- {elem_type} {elem_id}[/red]")
+            console.print(f"  [red]- {label}[/red]")
         else:
             fields = change.get("fields", {})
             field_strs = []
             for field_name, vals in fields.items():
                 field_strs.append(f"{field_name}: {vals['base']} → {vals['modified']}")
-            console.print(f"  [yellow]~ {elem_type} {elem_id}[/yellow]: {', '.join(field_strs)}")
+            text = escape(", ".join(field_strs))
+            console.print(f"  [yellow]~ {label}[/yellow]: {text}", soft_wrap=True)
 
 
 _OPERATORS = {
@@ -982,67 +975,41 @@ def _matches_where(element: object, field: str, op_str: str, value_str: str) -> 
         return bool(_OPERATORS[op_str](str(attr), value_str))
 
 
-def _apply_element_id_filter(
-    system: System,
-    element: ElementType,
-    element_id: str,
-) -> System:
-    """Filter a system by element id, returning a filtered copy.
-
-    Matches the unified element id. For generators and loads the id of the
-    connected bus also matches, so "show gens at bus B1" stays a one-liner.
+def _keep_elements(system: System, element: ElementType, keep: Callable[[Element], bool]) -> System:
+    """Return a copy of the system with only the elements that pass the test.
 
     Args:
         system: The power system to filter.
-        element: Which element type to filter.
-        element_id: The unified element id to filter by (e.g. "B1").
+        element: Which element type to filter. The other types stay as they are.
+        keep: Says whether an element stays.
 
     Returns:
-        A new system with only the matching elements.
+        The filtered system.
     """
-    filtered: dict[str, Any] = {}
-
-    if element == ElementType.buses or element == ElementType.all:
-        filtered["buses"] = [b for b in system.buses if b.id == element_id]
-    if element == ElementType.branches or element == ElementType.all:
-        filtered["branches"] = [b for b in system.branches if b.id == element_id]
-    if element == ElementType.generators or element == ElementType.all:
-        filtered["generators"] = [g for g in system.generators if element_id in (g.id, g.bus_id)]
-    if element == ElementType.loads or element == ElementType.all:
-        filtered["loads"] = [ld for ld in system.loads if element_id in (ld.id, ld.bus_id)]
-
-    return replace(system, **filtered)
+    names = _ELEMENT_NAMES if element == ElementType.all else (element.value,)
+    kept: dict[str, Any] = {name: [e for e in getattr(system, name) if keep(e)] for name in names}
+    return replace(system, **kept)
 
 
-def _apply_where_filter(
-    system: System,
-    element: ElementType,
-    where: str,
-) -> System:
-    """Apply a where filter to a system, returning a filtered copy.
+def _apply_element_id_filter(system: System, element: ElementType, element_id: str) -> System:
+    """Keep the elements with this id, or connected to the element with this id.
 
-    Only filters the specified element type. Other components are kept as-is.
+    Generators, loads and shunts also match on the id of their bus, so "show
+    gens at bus B1" stays a one-liner. Generator costs match on their generator.
     """
+    return _keep_elements(
+        system,
+        element,
+        lambda e: (
+            element_id in (e.id, getattr(e, "bus_id", None), getattr(e, "generator_id", None))
+        ),
+    )
+
+
+def _apply_where_filter(system: System, element: ElementType, where: str) -> System:
+    """Keep the elements that match a ``--where`` expression."""
     field, op_str, value_str = _parse_where(where)
-
-    filtered: dict[str, Any] = {}
-
-    if element == ElementType.buses or element == ElementType.all:
-        filtered["buses"] = [b for b in system.buses if _matches_where(b, field, op_str, value_str)]
-    if element == ElementType.branches or element == ElementType.all:
-        filtered["branches"] = [
-            b for b in system.branches if _matches_where(b, field, op_str, value_str)
-        ]
-    if element == ElementType.generators or element == ElementType.all:
-        filtered["generators"] = [
-            g for g in system.generators if _matches_where(g, field, op_str, value_str)
-        ]
-    if element == ElementType.loads or element == ElementType.all:
-        filtered["loads"] = [
-            ld for ld in system.loads if _matches_where(ld, field, op_str, value_str)
-        ]
-
-    return replace(system, **filtered)
+    return _keep_elements(system, element, lambda e: _matches_where(e, field, op_str, value_str))
 
 
 # =========================================================================

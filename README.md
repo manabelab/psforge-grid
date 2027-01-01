@@ -248,6 +248,8 @@ psforge-grid info ieee14.raw              # Table format
 psforge-grid info ieee14.raw -f json      # JSON for API/LLM
 psforge-grid info ieee14.raw -f summary   # Compact for tokens
 psforge-grid show ieee14.raw buses -f json
+psforge-grid show grid.psfg.json loads --tag area:kansai   # Also finds the tag on the bus
+psforge-grid diff base.psfg.json modified.psfg.json        # Every field of every element
 psforge-grid validate ieee14.raw --strict
 ```
 
