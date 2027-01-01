@@ -45,8 +45,9 @@ rewired — and `order` carries the same file position as a float.
 
 - `System.id` / `System.order` / `System.tags`, and `System.case_time` —
   the point in time the network data represents, as ISO-8601 with partial
-  precision (`"2026"`, `"2026-08"`, `"2026-08-20T15:00"`), so a monthly
-  snapshot does not need a fabricated day.
+  precision (`"2026"`, `"2026-08"`, `"2026-08-20T15:00+09:00"`), so a monthly
+  snapshot does not need a fabricated day. A time of day needs its UTC offset, so
+  cases from different time zones can be put in order.
 - `System.get_element(id)` — cross-type lookup by unified id.
 - `System.update(id, **fields)` — change an element of any type by its id. The new
   values are checked, and nothing changes if one is wrong.
@@ -66,7 +67,7 @@ rewired — and `order` carries the same file position as a float.
 - `System.assign_ids()` — opt-in regeneration of all ids by the standard
   rules, updating references and diagram keys consistently.
 - `System.validate()` now checks id syntax, system-wide id uniqueness,
-  GeneratorCost generator references and `case_time` format.
+  GeneratorCost generator references, and the format and date of `case_time`.
 - **A file format no longer has to live in this package.** `ParserFactory.register()`
   and `WriterFactory.register()` add one at runtime, and any installed distribution
   advertising the `psforge_grid.formats` entry-point group is registered the first

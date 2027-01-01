@@ -9,6 +9,7 @@ references, case_time format).
 import pickle
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -664,11 +665,74 @@ class TestSystemValidation:
         errors = system.validate()
         assert any("case_time '2026/08'" in e and "ISO-8601" in e for e in errors)
 
-    @pytest.mark.parametrize("case_time", ["2026", "2026-08", "2026-08-20T15:00"])
-    def test_validate_case_time_partial_precision_ok(self, case_time: str) -> None:
-        """ISO-8601 partial precision (year, month, minute) all pass."""
+    @pytest.mark.parametrize(
+        "case_time",
+        [
+            "2026",
+            "2026-08",
+            "2026-08-20",
+            "2028-02-29",
+            "2026-08-20T15:00+09:00",
+            "2026-08-20T15:00:30+09:00",
+            "2026-08-20T06:00+00:00",
+            "2026-08-20T01:30-04:00",
+            "2026-08-20T11:45+05:45",
+        ],
+    )
+    def test_validate_case_time_accepted_forms(self, case_time: str) -> None:
+        """Year, month, day, or a time of day with its UTC offset all pass."""
         system = System(buses=[Bus("B1", bus_type=3)], case_time=case_time)
         assert system.validate() == []
+
+    @pytest.mark.parametrize(
+        "case_time",
+        [
+            "2026-08-20T15:00",  # no offset
+            "2026-08-20 15:00+09:00",  # space instead of T
+            "2026-08-20T06:00Z",  # UTC is written +00:00
+            "2026-08-20T15:00+0900",
+            "2026-08-20T15:00+09",
+            "2026-08-20T25:00+09:00",
+            "2026-08-20T24:00+09:00",
+            "2026-08-20T15:60+09:00",
+            "2026-08-20T15:00+09:60",
+            "2026-08-20T15:00+24:00",
+            "2026-08+09:00",  # only a time of day has an offset
+            "2026-08-20T15:00+09:00\n",
+            "２０２６",
+            "",
+        ],
+    )
+    def test_validate_case_time_other_forms_are_errors(self, case_time: str) -> None:
+        """The message shows the form to use."""
+        errors = System(buses=[Bus("B1", bus_type=3)], case_time=case_time).validate()
+        assert len(errors) == 1
+        assert repr(case_time) in errors[0]
+        assert "2026-08-20T15:00+09:00" in errors[0]
+
+    @pytest.mark.parametrize(
+        "case_time", ["0000", "2026-13", "2026-00", "2026-02-29", "2026-02-30T12:00+09:00"]
+    )
+    def test_validate_case_time_date_that_does_not_exist_is_error(self, case_time: str) -> None:
+        """The form is right, but there is no such date."""
+        errors = System(buses=[Bus("B1", bus_type=3)], case_time=case_time).validate()
+        assert len(errors) == 1
+        assert "is not a real date" in errors[0]
+
+    def test_case_time_orders_cases_across_time_zones_and_dst(self) -> None:
+        """Parsed values sort by instant, including the hour repeated when DST ends."""
+        in_order = [
+            "2026-08-20T15:00+09:00",  # 06:00 UTC
+            "2026-08-20T10:00+00:00",
+            "2026-11-01T01:30-04:00",  # New York, before the clock goes back
+            "2026-11-01T01:30-05:00",  # the same clock time, one hour later
+        ]
+        for case_time in in_order:
+            assert System(case_time=case_time).validate() == []
+        shuffled = [in_order[i] for i in (3, 1, 0, 2)]
+        assert sorted(shuffled, key=datetime.fromisoformat) == in_order
+        first, second = (datetime.fromisoformat(t) for t in in_order[2:])
+        assert second - first == timedelta(hours=1)
 
     def test_validate_modified_system_valid(self, ieee14_system: System) -> None:
         """System modified via add_* methods passes validation."""

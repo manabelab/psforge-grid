@@ -7,6 +7,7 @@ docstrings say what each check is for.
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import TYPE_CHECKING
 
 from psforge_grid.models.identity import ID_PATTERN
@@ -15,8 +16,14 @@ if TYPE_CHECKING:
     from psforge_grid.models.bus import Bus
     from psforge_grid.models.system import System
 
-CASE_TIME_PATTERN = re.compile(r"^\d{4}(-\d{2}(-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?)?)?\Z")
-"""ISO-8601 with partial precision: "2026", "2026-08", "2026-08-20", "2026-08-20T15:00"."""
+CASE_TIME_PATTERN = re.compile(
+    r"[0-9]{4}(-[0-9]{2}(-[0-9]{2}"
+    r"(T([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?[+-]([01][0-9]|2[0-3]):[0-5][0-9])?)?)?"
+)
+"""ISO-8601 with partial precision; a time of day needs its UTC offset.
+
+"2026", "2026-08", "2026-08-20", "2026-08-20T15:00+09:00".
+"""
 
 Issue = dict[str, str]
 
@@ -29,12 +36,27 @@ def structural_errors(system: System) -> list[str]:
     """Run the checks of :meth:`System.validate`."""
     errors = _id_errors(system)
     errors += _reference_errors(system)
-    if system.case_time is not None and not CASE_TIME_PATTERN.match(system.case_time):
-        errors.append(
-            f"case_time {system.case_time!r} is not ISO-8601 "
-            "(expected e.g. '2026', '2026-08', '2026-08-20', '2026-08-20T15:00')"
-        )
+    errors += _case_time_errors(system.case_time)
     return errors
+
+
+def _case_time_errors(case_time: str | None) -> list[str]:
+    """Check that case_time is written in the one accepted form and is a real date."""
+    if case_time is None:
+        return []
+    # A JSON file can hold a number here, whatever the annotation says.
+    if not isinstance(case_time, str) or not CASE_TIME_PATTERN.fullmatch(case_time):
+        return [
+            f"case_time {case_time!r} is not ISO-8601 as psforge writes it (expected e.g. '2026', "
+            "'2026-08', '2026-08-20', '2026-08-20T15:00+09:00'; a time of day needs 'T' before it "
+            "and the UTC offset after it, '+00:00' for UTC)"
+        ]
+    year, month, day = (case_time[:10] + "-01-01").split("-")[:3]
+    try:
+        date(int(year), int(month), int(day))
+    except ValueError as exc:
+        return [f"case_time {case_time!r} is not a real date: {exc}"]
+    return []
 
 
 def _id_errors(system: System) -> list[str]:

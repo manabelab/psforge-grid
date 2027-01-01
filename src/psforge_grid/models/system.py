@@ -151,9 +151,17 @@ class System:
             convention, e.g. ``["area:west", "study:2030peak"]``.
         case_time: Point in time this network data represents (default: None).
             ISO-8601 with partial precision allowed: ``"2026"``, ``"2026-08"``,
-            ``"2026-08-20"``, or ``"2026-08-20T15:00"``. A string rather than
-            a datetime because "the August 2026 snapshot" has no meaningful
-            day or hour; lexicographic order still matches chronological order.
+            ``"2026-08-20"``, or ``"2026-08-20T15:00+09:00"``. A string rather
+            than a datetime because "the August 2026 snapshot" has no meaningful
+            day or hour. A time of day needs its UTC offset (``+00:00`` for
+            UTC), so that cases from different time zones can be compared and
+            the hour repeated when daylight saving time ends is not ambiguous.
+            ``datetime.isoformat(timespec="minutes")`` writes this form for a
+            datetime that has a time zone. A year, month or day has no offset
+            and means the local calendar of the system. To sort by time, compare
+            ``datetime.fromisoformat(case_time)``, not the strings:
+            ``"2026-08-20T15:00+09:00"`` is earlier than
+            ``"2026-08-20T10:00+00:00"``.
         description: Free-text description providing context about the system.
             For LLM-friendly output.
         diagram_schematic: Schematic single-line diagram layout data.
@@ -1007,7 +1015,8 @@ class System:
         - Branch bus references (from_bus_id, to_bus_id)
         - Generator, load, and shunt bus references
         - GeneratorCost generator references (generator_id)
-        - case_time format (ISO-8601, partial precision allowed)
+        - case_time format (ISO-8601, partial precision allowed, UTC offset
+          required with a time of day) and that the date exists
 
         These are mistakes in any system, whatever it is used for. What only
         one kind of analysis needs is checked by the package that runs it: a

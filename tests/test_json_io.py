@@ -20,6 +20,7 @@ from psforge_grid.io import (
     parse_json,
     write_json,
 )
+from psforge_grid.io.errors import ValidationWarning
 from psforge_grid.io.json_writer import FORMAT_NAME, FORMAT_VERSION
 from psforge_grid.models.scenario import Modification, ScenarioSet
 
@@ -78,7 +79,7 @@ def simple_system() -> System:
         name="Test 3-Bus System",
         id="SYS3",
         tags=["purpose:testing", "size:small"],
-        case_time="2026-08-20T12:00",
+        case_time="2026-08-20T12:00+09:00",
         description="Simple test system for JSON I/O",
     )
 
@@ -118,7 +119,7 @@ class TestJsonWriter:
         assert data["system"]["description"] == "Simple test system for JSON I/O"
         assert data["system"]["id"] == "SYS3"
         assert data["system"]["tags"] == ["purpose:testing", "size:small"]
-        assert data["system"]["case_time"] == "2026-08-20T12:00"
+        assert data["system"]["case_time"] == "2026-08-20T12:00+09:00"
 
     def test_write_element_ids(self, simple_system: System, json_output_path: Path) -> None:
         """Elements are written with unified string ids and string references."""
@@ -224,7 +225,20 @@ class TestJsonParser:
 
         assert loaded.id == "SYS3"
         assert loaded.tags == ["purpose:testing", "size:small"]
-        assert loaded.case_time == "2026-08-20T12:00"
+        assert loaded.case_time == "2026-08-20T12:00+09:00"
+
+    def test_numeric_case_time_is_a_warning_not_a_crash(
+        self, simple_system: System, json_output_path: Path
+    ) -> None:
+        """A file with the number 2026 as case_time loads, and says what is wrong."""
+        write_json(simple_system, json_output_path)
+        data = json.loads(json_output_path.read_text(encoding="utf-8"))
+        data["system"]["case_time"] = 2026
+        json_output_path.write_text(json.dumps(data), encoding="utf-8")
+
+        with pytest.warns(ValidationWarning, match="case_time 2026 is not ISO-8601"):
+            loaded = parse_json(json_output_path)
+        assert loaded.num_buses == 3
 
     def test_round_trip_bus_values(self, simple_system: System, json_output_path: Path) -> None:
         """Bus field values are preserved in round-trip."""
