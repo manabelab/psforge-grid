@@ -271,5 +271,5 @@ class TestSystemFacadeSeesRegisteredFormats:
 
 class TestPluginErrorDescription:
     def test_description_names_the_entry_point_and_the_distribution(self) -> None:
-        error = PluginError("pop", "psforge-cpat", "RuntimeError('boom')")
-        assert error.to_description() == "pop (from psforge-cpat): RuntimeError('boom')"
+        error = PluginError("toy", "toy-format", "RuntimeError('boom')")
+        assert error.to_description() == "toy (from toy-format): RuntimeError('boom')"
