@@ -6,10 +6,14 @@ the unified string-identifier scheme (system-wide unique ids, GeneratorCost
 references, case_time format).
 """
 
+from dataclasses import FrozenInstanceError
+
 import pytest
 
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
+from psforge_grid.models.diagram import BranchRoute, BusPosition, DiagramData, DiagramLabel
+from psforge_grid.models.errors import UpdateError
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
 from psforge_grid.models.load import Load
@@ -180,6 +184,204 @@ class TestAddLoad:
             small_system.add_load(load)
 
 
+class TestElementsAreFrozen:
+    """A direct assignment would skip the element's checks."""
+
+    @pytest.mark.parametrize(
+        ("element", "field"),
+        [
+            (Bus("B1", bus_type=1), "bus_type"),
+            (Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1), "status"),
+            (Generator("G1", bus_id="B1", p_gen=1.0), "status"),
+            (Load("LD1", bus_id="B1", p_load=1.0), "status"),
+            (Shunt("SH1", bus_id="B1"), "status"),
+            (GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[1.0]), "model"),
+        ],
+    )
+    def test_assignment_raises(self, element: object, field: str) -> None:
+        with pytest.raises(FrozenInstanceError):
+            setattr(element, field, 1)
+
+
+class TestUpdate:
+    """Tests for System.update()."""
+
+    def test_replaces_the_element_in_place(self, small_system: System) -> None:
+        small_system.add_load(Load("LD2", bus_id="B1", p_load=0.3))
+        before = small_system.loads[0]
+        after = small_system.update("LD1", p_load=0.5)
+        assert small_system.loads[0] is after
+        assert (after.p_load, after.q_load, after.bus_id) == (0.5, 0.2, "B2")
+        assert [load.id for load in small_system.loads] == ["LD1", "LD2"]
+        assert before.p_load == 0.8
+
+    @pytest.mark.parametrize(
+        ("element_id", "changes"),
+        [
+            ("B2", {"base_kv": 66.0}),
+            ("BR1", {"x_pu": 0.2, "status": 0}),
+            ("G1", {"p_gen": 0.4}),
+            ("SH1", {"b_pu": 0.3}),
+            ("GC1", {"coefficients": (0.0, 5.0)}),
+        ],
+    )
+    def test_works_for_every_element_type(
+        self, small_system: System, element_id: str, changes: dict[str, object]
+    ) -> None:
+        small_system.shunts.append(Shunt("SH1", bus_id="B2", b_pu=0.1))
+        small_system.generator_costs.append(
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
+        )
+        small_system.update(element_id, **changes)
+        element = small_system.get_element(element_id)
+        assert {name: getattr(element, name) for name in changes} == changes
+
+    @pytest.mark.parametrize(
+        ("element_id", "changes", "message"),
+        [
+            ("LD9", {"p_load": 0.5}, "No element with id 'LD9'"),
+            ("LD1", {"p_laod": 0.5}, "Load LD1: no such field: p_laod.*p_load"),
+            ("LD1", {"id": "LD2"}, "cannot change an id"),
+            ("BR1", {"status": 7}, "Branch BR1: .*status"),
+            ("LD1", {"bus_id": "B9"}, "Load LD1: bus_id 'B9' not in system"),
+            ("BR1", {"to_bus_id": "B9"}, "Branch BR1: to_bus_id 'B9' not in system"),
+        ],
+    )
+    def test_a_wrong_request_changes_nothing(
+        self, small_system: System, element_id: str, changes: dict[str, object], message: str
+    ) -> None:
+        before = list(small_system.elements())
+        with pytest.raises(ValueError, match=message):
+            small_system.update(element_id, **changes)
+        assert list(small_system.elements()) == before
+
+    def test_unknown_generator_reference_is_refused(self, small_system: System) -> None:
+        small_system.generator_costs.append(
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
+        )
+        with pytest.raises(ValueError, match="generator_id 'G9' not in system"):
+            small_system.update("GC1", generator_id="G9")
+
+    def test_a_duplicate_id_is_refused(self, small_system: System) -> None:
+        """Appending to a list can still make one; changing either would be a guess."""
+        small_system.generators.append(Generator("LD1", bus_id="B1", p_gen=0.1))
+        with pytest.raises(ValueError, match="'LD1' is used by Generator and Load"):
+            small_system.update("LD1", status=0)
+
+
+class TestUpdateMany:
+    """Tests for System.update_many()."""
+
+    def test_changes_elements_of_different_types(self, small_system: System) -> None:
+        new = small_system.update_many(
+            {"LD1": {"p_load": 0.5, "q_load": 0.0}, "BR1": {"status": 0}, "B1": {}}
+        )
+        assert (small_system.loads[0].p_load, small_system.loads[0].q_load) == (0.5, 0.0)
+        assert small_system.branches[0].status == 0
+        assert list(new) == ["LD1", "BR1", "B1"]
+        assert all(small_system.get_element(id_) is element for id_, element in new.items())
+
+    @pytest.mark.parametrize(
+        ("bad", "message"),
+        [
+            ({"LD9": {"p_load": 0.5}}, "'LD9'"),
+            ({"G1": {"status": 7}}, "Generator G1"),
+            ({"BR1": {"to_bus_id": "B9"}}, "Branch BR1"),
+        ],
+    )
+    def test_one_mistake_changes_nothing(
+        self, small_system: System, bad: dict[str, dict[str, object]], message: str
+    ) -> None:
+        before = list(small_system.elements())
+        with pytest.raises(ValueError, match=message):
+            small_system.update_many({"LD1": {"p_load": 0.5}, **bad, "B2": {"base_kv": 66.0}})
+        assert list(small_system.elements()) == before
+
+    def test_every_mistake_is_listed(self, small_system: System) -> None:
+        with pytest.raises(UpdateError) as caught:
+            small_system.update_many(
+                {
+                    "LD9": {"p_load": 0.5},
+                    "BR1": {"to_bus_id": "B9", "status": 7, "x": 1},
+                    "G1": {"p_gen": 0.5},
+                }
+            )
+        errors = caught.value.errors
+        assert len(errors) == 4
+        assert "LD9" in errors[0]
+        assert all(error.startswith("Branch BR1: ") for error in errors[1:])
+
+    def test_the_message_stays_short(self, small_system: System) -> None:
+        """One wrong name in a comprehension repeats for every element."""
+        small_system.loads = [Load(f"LD{n}", bus_id="B1", p_load=0.1) for n in range(1, 1001)]
+        with pytest.raises(UpdateError) as caught:
+            small_system.update_many({load.id: {"status": 7} for load in small_system.loads})
+        assert len(caught.value.errors) == 1000
+        message = str(caught.value)
+        assert message.startswith("1000 mistakes, nothing was changed: Load LD1: ")
+        assert "Load LD3" in message
+        assert "Load LD4" not in message
+        assert "and 997 more" in message
+
+    def test_nothing_to_change(self, small_system: System) -> None:
+        assert small_system.update_many({}) == {}
+
+
+class TestChangeId:
+    """Tests for System.change_id()."""
+
+    @pytest.fixture
+    def system(self, small_system: System) -> System:
+        small_system.shunts.append(Shunt("SH1", bus_id="B2", b_pu=0.1))
+        small_system.generator_costs.append(
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.0, 1.0])
+        )
+        small_system.diagram_schematic = DiagramData(
+            bus_positions={"B1": BusPosition(x=0, y=0), "B2": BusPosition(x=1, y=0)},
+            branch_routes={"BR1": BranchRoute()},
+            labels=[DiagramLabel(element_type="bus", element_id="B2", text_type="name")],
+        )
+        return small_system
+
+    def test_every_reference_to_a_bus_follows(self, system: System) -> None:
+        new = system.change_id("B2", "Sapporo")
+        assert system.buses[1] is new
+        assert new.id == "Sapporo"
+        assert system.branches[0].to_bus_id == "Sapporo"
+        assert system.branches[0].from_bus_id == "B1"
+        assert system.loads[0].bus_id == "Sapporo"
+        assert system.shunts[0].bus_id == "Sapporo"
+        assert system.diagram_schematic is not None
+        assert list(system.diagram_schematic.bus_positions) == ["B1", "Sapporo"]
+        assert system.diagram_schematic.labels[0].element_id == "Sapporo"
+        assert system.validate() == []
+
+    def test_generator_and_branch_references_follow(self, system: System) -> None:
+        system.change_id("G1", "Unit_1")
+        system.change_id("BR1", "Line_1")
+        assert system.generator_costs[0].generator_id == "Unit_1"
+        assert system.diagram_schematic is not None
+        assert list(system.diagram_schematic.branch_routes) == ["Line_1"]
+        assert [e.id for e in system.elements()][:3] == ["B1", "B2", "Line_1"]
+        assert system.validate() == []
+
+    @pytest.mark.parametrize(
+        ("old", "new", "message"),
+        [
+            ("B9", "B10", "No element with id 'B9'"),
+            ("B2", "G1", "Bus B2: id 'G1' is already in use"),
+            ("B2", "B-2", "Bus B2: Invalid Bus id"),
+        ],
+    )
+    def test_a_wrong_request_changes_nothing(
+        self, system: System, old: str, new: str, message: str
+    ) -> None:
+        before = list(system.elements())
+        with pytest.raises(UpdateError, match=message):
+            system.change_id(old, new)
+        assert list(system.elements()) == before
+
+
 class TestSystemValidation:
     """Tests for System.validate()."""
 
@@ -228,11 +430,11 @@ class TestSystemValidation:
     def test_validate_invalid_id_syntax(self) -> None:
         """An id violating [A-Za-z0-9_]+ is caught by validate().
 
-        Construction rejects such ids, so this simulates data loaded around
-        __post_init__ (e.g. hand-edited JSON) by mutating the field afterward.
+        Construction rejects such ids and fields cannot be assigned, so this
+        goes around both, as unpickling would.
         """
         bus = Bus("B1", bus_type=3)
-        bus.id = "B 1"  # bypass __post_init__, as hand-edited data would
+        object.__setattr__(bus, "id", "B 1")
         system = System(buses=[bus])
         errors = system.validate()
         assert any("Bus id 'B 1' is invalid" in e for e in errors)

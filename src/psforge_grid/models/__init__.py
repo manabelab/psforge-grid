@@ -27,6 +27,7 @@ from psforge_grid.models.enums import (
     SystemHealthStatus,
     VoltageStatus,
 )
+from psforge_grid.models.errors import UpdateError
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
 from psforge_grid.models.limits import LimitsConfig
@@ -59,6 +60,8 @@ __all__ = [
     "Severity",
     "SystemHealthStatus",
     "VoltageStatus",
+    # Exceptions
+    "UpdateError",
     # Configuration
     "LimitsConfig",
 ]

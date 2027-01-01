@@ -6,12 +6,13 @@ Used by OPF (Optimal Power Flow) and UC (Unit Commitment) formulations.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from psforge_grid.models.identity import validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id
 
 
-@dataclass
+@dataclass(frozen=True)
 class GeneratorCost:
     """Generator cost data class for economic dispatch and OPF.
 
@@ -64,10 +65,10 @@ class GeneratorCost:
     model: int
     startup: float = 0.0
     shutdown: float = 0.0
-    coefficients: list[float] = field(default_factory=list)
+    coefficients: Sequence[float] = ()
     order: float | None = None
     name: str | None = None
-    tags: list[str] = field(default_factory=list)
+    tags: Sequence[str] = ()
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -78,6 +79,8 @@ class GeneratorCost:
                 model is not 1 or 2.
         """
         validate_id(self.id, "GeneratorCost")
+        freeze_sequence(self, "tags")
+        freeze_sequence(self, "coefficients")
         if self.model not in [1, 2]:
             raise ValueError(
                 f"Invalid cost model: {self.model}. Must be 1 (piecewise linear) or 2 (polynomial)."
@@ -180,7 +183,7 @@ class GeneratorCost:
 
         lines = [
             f"Generator Cost {self.id} for generator {self.generator_id}: {model_name}",
-            f"  Coefficients: {self.coefficients}",
+            f"  Coefficients: {list(self.coefficients)}",
         ]
 
         if self.is_polynomial and self.coefficients:

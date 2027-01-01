@@ -229,7 +229,7 @@ class TestCase5PJM:
         costs_by_generator = {c.generator_id: c for c in system.generator_costs}
         assert set(costs_by_generator) == set(expected_c1_by_generator)
         for gen_id, c1 in expected_c1_by_generator.items():
-            assert costs_by_generator[gen_id].coefficients == [0.0, c1, 0.0]
+            assert costs_by_generator[gen_id].coefficients == (0.0, c1, 0.0)
 
     def test_gencost_linkage_robust_to_reordering(self, system):
         """Test that generator_id linkage survives reordering of generators.
@@ -254,7 +254,7 @@ class TestCase5PJM:
         # The 40 $/MWh unit is still the one on bus 4
         gen_b4 = [g for g in reordered.generators if g.bus_id == "B4"]
         assert len(gen_b4) == 1
-        assert costs_by_generator[gen_b4[0].id].coefficients == [0.0, 40.0, 0.0]
+        assert costs_by_generator[gen_b4[0].id].coefficients == (0.0, 40.0, 0.0)
 
     def test_gencost_evaluate(self, system):
         """Test cost function evaluation."""

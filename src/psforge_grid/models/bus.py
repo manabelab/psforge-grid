@@ -6,12 +6,13 @@ This module defines the Bus class representing electrical buses in a power syste
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-from psforge_grid.models.identity import validate_id
+from psforge_grid.models.identity import freeze_sequence, validate_id
 
 
-@dataclass
+@dataclass(frozen=True)
 class Bus:
     """Bus data class for power system analysis.
 
@@ -74,7 +75,7 @@ class Bus:
     number: int | None = None
     order: float | None = None
     name: str | None = None
-    tags: list[str] = field(default_factory=list)
+    tags: Sequence[str] = ()
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -85,6 +86,7 @@ class Bus:
                 bus_type is not 1, 2, 3, or 4.
         """
         validate_id(self.id, "Bus")
+        freeze_sequence(self, "tags")
         if self.bus_type not in [1, 2, 3, 4]:
             raise ValueError(
                 f"Invalid bus_type: {self.bus_type}. "

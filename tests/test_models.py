@@ -47,7 +47,7 @@ class TestBus:
         assert bus.v_min == 0.9
         assert bus.number is None
         assert bus.order is None
-        assert bus.tags == []
+        assert bus.tags == ()
         assert bus.name is None
 
     def test_bus_invalid_type(self):
@@ -107,15 +107,22 @@ class TestBus:
         """tags and order fields hold the values given at construction."""
         bus = Bus("B1", bus_type=1, order=1.5, tags=["area:kansai", "voltage:500kV"])
         assert bus.order == 1.5
-        assert bus.tags == ["area:kansai", "voltage:500kV"]
+        assert bus.tags == ("area:kansai", "voltage:500kV")
 
-    def test_bus_tags_default_is_independent(self):
-        """The default tags list is per-instance, not shared."""
-        bus_a = Bus("B1", bus_type=1)
-        bus_b = Bus("B2", bus_type=1)
-        bus_a.tags.append("area:kansai")
-        assert bus_a.tags == ["area:kansai"]
-        assert bus_b.tags == []
+    def test_bus_tags_cannot_be_changed_in_place(self):
+        """A bus keeps its own copy, as a tuple, so frozen covers the contents too."""
+        tags = ["area:kansai"]
+        bus = Bus("B1", bus_type=1, tags=tags)
+        tags.append("voltage:500kV")
+        assert bus.tags == ("area:kansai",)
+        with pytest.raises(AttributeError):
+            bus.tags.append("voltage:500kV")
+
+    @pytest.mark.parametrize("tags", ["area:kansai", None])
+    def test_tags_that_are_not_a_list_are_refused(self, tags):
+        """A single string would otherwise become one tag per character."""
+        with pytest.raises(ValueError, match="Invalid tags"):
+            Bus("B1", bus_type=1, tags=tags)
 
 
 class TestBranch:
@@ -144,7 +151,7 @@ class TestBranch:
         assert branch.status == 1
         assert branch.circuit_id is None
         assert branch.order is None
-        assert branch.tags == []
+        assert branch.tags == ()
         assert branch.name is None
 
     def test_branch_invalid_id_characters(self):
@@ -259,7 +266,7 @@ class TestGenerator:
         assert gen.status == 1
         assert gen.machine_id is None
         assert gen.order is None
-        assert gen.tags == []
+        assert gen.tags == ()
         assert gen.name is None
 
     def test_generator_machine_id_is_preserved(self):
@@ -271,7 +278,7 @@ class TestGenerator:
         """tags and order fields hold the values given at construction."""
         gen = Generator("G1", bus_id="B1", p_gen=1.0, order=3.0, tags=["facility:shin_osaka"])
         assert gen.order == 3.0
-        assert gen.tags == ["facility:shin_osaka"]
+        assert gen.tags == ("facility:shin_osaka",)
 
     def test_generator_status(self):
         """Test generator status."""
@@ -325,7 +332,7 @@ class TestLoad:
         assert load.status == 1
         assert load.load_id is None
         assert load.order is None
-        assert load.tags == []
+        assert load.tags == ()
         assert load.name is None
 
     def test_load_status(self):
@@ -376,7 +383,7 @@ class TestShunt:
         assert shunt.status == 1
         assert shunt.shunt_id is None
         assert shunt.order is None
-        assert shunt.tags == []
+        assert shunt.tags == ()
         assert shunt.name is None
 
     def test_shunt_capacitor(self):
@@ -404,16 +411,16 @@ class TestGeneratorCost:
         assert cost.id == "GC1"
         assert cost.generator_id == "G1"
         assert cost.model == 2
-        assert cost.coefficients == [0.04, 20.0, 100.0]
+        assert cost.coefficients == (0.04, 20.0, 100.0)
 
     def test_generator_cost_default_values(self):
         """Test that GeneratorCost uses correct default values."""
         cost = GeneratorCost("GC1", generator_id="G1", model=2)
         assert cost.startup == 0.0
         assert cost.shutdown == 0.0
-        assert cost.coefficients == []
+        assert cost.coefficients == ()
         assert cost.order is None
-        assert cost.tags == []
+        assert cost.tags == ()
         assert cost.name is None
 
     def test_generator_cost_invalid_id_characters(self):

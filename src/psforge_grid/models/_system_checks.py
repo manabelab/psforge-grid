@@ -43,7 +43,7 @@ def _id_errors(system: System) -> list[str]:
     seen: dict[str, str] = {}
     for element in system.elements():
         kind, id_ = type(element).__name__, element.id
-        # __post_init__ checks this too, but not when an id is changed later.
+        # __post_init__ checks this too, unless something went around it.
         if not ID_PATTERN.match(id_):
             errors.append(f"{kind} id {id_!r} is invalid: ids must match [A-Za-z0-9_]+")
         if id_ in seen:
