@@ -151,9 +151,18 @@ class System:
             convention, e.g. ``["area:west", "study:2030peak"]``.
         case_time: Point in time this network data represents (default: None).
             ISO-8601 with partial precision allowed: ``"2026"``, ``"2026-08"``,
-            ``"2026-08-20"``, or ``"2026-08-20T15:00"``. A string rather than
-            a datetime because "the August 2026 snapshot" has no meaningful
-            day or hour; lexicographic order still matches chronological order.
+            ``"2026-08-20"``, ``"2026-08-20T15:00"``, or with the UTC offset
+            ``"2026-08-20T15:00+09:00"`` (``+00:00`` for UTC). A string rather
+            than a datetime because "the August 2026 snapshot" has no meaningful
+            day or hour. Without an offset the value is local time of the
+            system. That is enough while all cases are in one time zone. Write
+            the offset when cases from several time zones are compared, or for
+            the hour that is repeated when daylight saving time ends.
+            To sort cases that all have a time of day, compare
+            ``datetime.fromisoformat(case_time)``, not the strings:
+            ``"2026-08-20T15:00+09:00"`` is earlier than
+            ``"2026-08-20T10:00+00:00"``. Give all of them an offset or none:
+            Python raises ``TypeError`` when it orders one with and one without.
         description: Free-text description providing context about the system.
             For LLM-friendly output.
         diagram_schematic: Schematic single-line diagram layout data.
@@ -1007,7 +1016,8 @@ class System:
         - Branch bus references (from_bus_id, to_bus_id)
         - Generator, load, and shunt bus references
         - GeneratorCost generator references (generator_id)
-        - case_time format (ISO-8601, partial precision allowed)
+        - case_time format (ISO-8601, partial precision allowed, UTC offset
+          optional) and that the date exists
 
         These are mistakes in any system, whatever it is used for. What only
         one kind of analysis needs is checked by the package that runs it: a
