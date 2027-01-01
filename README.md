@@ -33,7 +33,7 @@ system.to_file("output.m")                           # Auto-detect
 
 # Explore the system
 print(f"Buses: {len(system.buses)}, Branches: {len(system.branches)}")
-print(system.to_summary())
+print(system.to_description())
 ```
 
 ```bash
@@ -50,7 +50,7 @@ psforge-grid show case14.m buses -f json
 | **Educational design** | Rich docstrings, clear naming | Varies |
 | **Type hints** | Complete type annotations | Often missing |
 | **CLI included** | Yes, with multiple output formats | Usually separate |
-| **Multi-format I/O** | 5 formats: RAW (v33/v34), MATPOWER, OpenDSS, psforge JSON | Usually single format |
+| **Multi-format I/O** | 4 formats: RAW (v33/v34), MATPOWER, OpenDSS, psforge JSON | Usually single format |
 
 ## Overview
 
@@ -58,7 +58,7 @@ psforge-grid serves as the **Hub** of the psforge ecosystem, providing:
 
 - Common data classes (`System`, `Bus`, `Branch`, `Generator`, `GeneratorCost`, `Load`, `Shunt`)
 - **Diagram data** (`DiagramData`, `BusPosition`, `BranchRoute`) for single-line diagram layouts and GIS coordinates
-- **Parsers & Writers** for 7 formats (see [Supported Formats](#supported-formats))
+- **Parsers & Writers** for 4 formats and scenario files (see [Supported Formats](#supported-formats))
 - **Factory pattern**: `ParserFactory` / `WriterFactory` for format-agnostic I/O
 - **Scenario loading**: Base case + differential modifications for N-1 / parametric studies
 - OPF data support (`GeneratorCost` with polynomial and piecewise-linear cost models)
@@ -91,7 +91,7 @@ The parser supports **core power flow data** for AC power flow analysis:
 | Branch Data | Yes | Yes | Transmission lines |
 | Transformer Data | Yes | Yes | Two-winding, magnetizing admittance, `is_xfmr` flag |
 
-**Not yet supported:** Area/Zone/Owner Data, DC lines, FACTS, Switched Shunts, Three-winding Transformers.
+**Not yet supported:** Area/Zone/Owner Data, DC lines, FACTS, Switched Shunts, Three-winding Transformers, transformer unit codes other than `CW=CZ=CM=1`. Where these affect the network, the parser issues a `ParseWarning` and lists it in `System.parse_report.warnings`.
 
 **Test data sources** (terms for each are recorded in [`tests/fixtures/NOTICE.md`](tests/fixtures/NOTICE.md)):
 - New England 39-bus (v34): [NatLabRockies/ParaEMT_public](https://github.com/NatLabRockies/ParaEMT_public) — BSD 3-Clause, written by PSS/E 34.8 itself
@@ -118,7 +118,12 @@ Supports [MATPOWER](https://matpower.app/) `.m` files, including [pglib-opf](htt
 system = System.from_matpower("pglib_opf_case14_ieee.m")
 for cost in system.generator_costs:
     print(cost.to_description())
-    # "Generator Cost (polynomial, degree 2): 0.0430 * P^2 + 20.00 * P + 0.00"
+
+# Generator Cost GC1 for generator G1: Polynomial
+#   Coefficients: [0.0, 7.920951, 0.0]
+#   Cost function: 0.0000*P^2 + 7.9210*P + 0.0000
+#   Startup: $0.00, Shutdown: $0.00
+# ...
 ```
 
 </details>
@@ -154,7 +159,7 @@ Supports [OpenDSS](https://opendss.epri.com/) `.dss` script files via [opendssdi
 Human/LLM-friendly native format with explicit metadata, distinct from pglib-uc JSON.
 
 - **Extension**: `.psfg.json`
-- **Metadata**: `"format": "psforge-grid"`, `"version": "1.0"`
+- **Metadata**: `"format": "psforge-grid"`, `"version": "2.0"` (1.x files are read and migrated on load)
 - **Field names**: snake_case with unit suffixes (`_pu`, `_mw`, `_kv`)
 - **Compact output**: `None` fields omitted by default
 
@@ -172,28 +177,57 @@ system.to_json("full.psfg.json", omit_none=False)
 Define N-1 contingencies or parametric studies with minimal data:
 
 ```python
-from psforge_grid.io import load_scenarios, write_scenario
+from psforge_grid import System
+from psforge_grid.models.scenario import Modification, ScenarioDefinition, ScenarioSet
 
 # Define scenarios
-write_scenario(
-    "contingencies.psfg.json",
-    base_case="ieee14.psfg.json",
+scenario_set = ScenarioSet(
+    base=System.from_raw("ieee14.raw"),
     scenarios=[
-        {
-            "name": "N-1_Line_1-5",
-            "modifications": [
-                {"target": "branches", "match": {"from_bus": 1, "to_bus": 5},
-                 "set": {"status": 0}}
-            ]
-        },
+        ScenarioDefinition(
+            name="N-1_Line_1-5",
+            modifications=[
+                Modification(
+                    target="branches",
+                    match={"from_bus_id": "B1", "to_bus_id": "B5"},
+                    set_values={"status": 0},
+                )
+            ],
+        ),
     ],
 )
 
-# Load: returns {"base": System, "N-1_Line_1-5": System, ...}
-scenarios = load_scenarios("contingencies.psfg.json")
+# The base case is stored as a path, in any format System.from_file() reads
+scenario_set.to_json("contingencies.psfg.json", base_case_path="ieee14.raw")
+
+# Load, then build every case: {"base": System, "N-1_Line_1-5": System}
+systems = ScenarioSet.from_json("contingencies.psfg.json").resolve()
 ```
 
 </details>
+
+## Reading and Validation
+
+Apart from duplicate ids, which are refused at once, a mistake is a warning when you read a file and an error when you calculate with it. Unfinished data can be opened and repaired, but not turned into a result.
+
+| Step | What is checked | If something is wrong |
+|------|-----------------|-----------------------|
+| **Read** (psforge-grid) | How the file was read: records skipped, data not interpreted | `ParseWarning`, details in `System.parse_report`. `strict=True` raises if a record was skipped |
+| **Read** (psforge-grid) | Duplicate ids, or two buses with the same number | `DuplicateIdError`. References to them are ambiguous, so correct the file |
+| **Read** (psforge-grid) | `System.validate()`: broken references and other clear mistakes | `ValidationWarning`. The system is returned as the file states it |
+| **Calculate** (psforge-flow, psforge-fault) | `System.validate()` again, plus what that analysis needs | `ValueError`, and nothing is calculated |
+
+```python
+system = System.from_raw("ieee14.raw")  # warns about clear mistakes
+system.update("LD1", p_load=0.5)        # change an element by its id
+errors = system.validate()  # [] when nothing is wrong
+```
+
+Elements cannot be assigned to: `load.p_load = 0.5` raises. `System.update(id, **fields)` works for every element type, because ids are unique across the system. To change several elements at once, use `system.update_many({"LD1": {"p_load": 0.5}, "BR3": {"status": 0}})`. Both check the new values as if the elements were newly made, and change nothing at all if one is wrong. The `UpdateError` they raise shows the first few mistakes, and its `errors` lists every one. `update(id, tags=[...])` replaces every tag, so use `system.add_tags("LD1", "kv:66")` and `system.remove_tags("LD1", "area:west")` to change some of them. To change an id, use `system.change_id("B2", "Sapporo")`, which also changes every reference to it. `system.loads` and the other element fields are tuples, so `system.loads.append(...)` and `system.loads = [...]` raise too. Add elements with `add_load()` and the other `add_*` methods, which check the id and the bus first, and remove them with `system.remove("LD1", "SH2")`. `remove()` refuses while another element refers to one that would go, so a bus is removed together with what is connected to it. `system.loads` is always sorted by the `order` of its elements, which is 1.0, 2.0, ... in a file that was read; `system.update("LD9", order=1.5)` moves a load between the first two, and elements without an `order` come last. To make a changed copy instead, use `dataclasses.replace(system, loads=[...])`; `validate()` finds ids and references that do not fit.
+
+To find elements by tag, use `system.find_by_tags("area:kansai", "kv:500")`, or `system.find_by_tags("area:kansai", kind=Load)` for one type. It returns the elements that have every tag, either themselves or on a bus they are connected to, so an area only has to be written on the buses. A tie line between two areas is found for both of them.
+
+psforge-grid checks only what is wrong in any system. What one kind of analysis needs belongs to the package that runs it: psforge-flow checks for a slack bus, and psforge-fault does not need one. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate.
 
 ## LLM Affinity Design
 
@@ -207,9 +241,11 @@ scenarios = load_scenarios("contingencies.psfg.json")
 | **to_description()** | Human/LLM-readable output methods |
 
 ```python
-bus = system.get_bus(14)
+bus = system.get_bus("B14")
 print(bus.to_description())
-# Output: "Bus 14 (LOAD_BUS): 13.8 kV, PQ type"
+# Bus B14 [#14]: PQ (Load) at 1.0 kV
+#   Voltage: 1.0000 pu @ 0.00°
+#   Limits: 0.94 - 1.06 pu
 ```
 
 ### CLI for LLM Integration
@@ -219,6 +255,8 @@ psforge-grid info ieee14.raw              # Table format
 psforge-grid info ieee14.raw -f json      # JSON for API/LLM
 psforge-grid info ieee14.raw -f summary   # Compact for tokens
 psforge-grid show ieee14.raw buses -f json
+psforge-grid show grid.psfg.json loads --tag area:kansai   # Also finds the tag on the bus
+psforge-grid diff base.psfg.json modified.psfg.json        # Every field of every element
 psforge-grid validate ieee14.raw --strict
 ```
 

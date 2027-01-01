@@ -5,6 +5,199 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2027-01-01
+
+### Changed (BREAKING)
+
+Every element is now identified by a unified string `id` (`^[A-Za-z0-9_]+$`,
+unique across the whole system, all element types combined) and carries a
+common identity layer: `id` / `order` (sort order, `float | None`) / `name` /
+`tags` (`"key:value"` convention for region/voltage/facility grouping).
+Identifier roles moved to `id`; the source-format keys remain as optional
+round-trip data. Parsers generate ids deterministically: `B{number}` for
+buses (file position where the format has no bus numbers) and type prefix +
+1-based file position for everything else (`BR1`, `G1`, `LD1`, `SH1`,
+`GC1`). Connection and source-key information deliberately stay out of the
+id — an id that embeds `from`/`to` starts lying the moment the branch is
+rewired — and `order` carries the same file position as a float.
+
+| Element | Before | After |
+|---------|--------|-------|
+| Bus | `bus_id: int` | `id: str` + `number: int \| None` (source bus number) |
+| Branch | `from_bus: int` / `to_bus: int` | `from_bus_id: str` / `to_bus_id: str` (Bus.id refs) |
+| Branch | `circuit_id: str = "1"` | `circuit_id: str \| None = None` (source data) |
+| Generator | `bus_id: int` / `gen_id: str = "1"` | `bus_id: str` / `machine_id: str \| None` |
+| Load | `bus_id: int` / `load_id: str = "1"` | `bus_id: str` / `load_id: str \| None` |
+| Shunt | `bus_id: int` / `shunt_id: str = "1"` | `bus_id: str` / `shunt_id: str \| None` |
+| GeneratorCost | `gen_index: int` (list position) | `generator_id: str` (survives reordering) |
+| DiagramData | `dict[int, ...]` / `dict[tuple, ...]` keys | keyed by element `id` strings |
+
+- `System.get_bus()` / `get_bus_index()` / `get_bus_ids()` /
+  `get_bus_generators()` and friends take/return string ids.
+- psforge-grid JSON format version is now **2.0**. Version 1.x files are
+  still read: elements are migrated to the identity schema on load
+  (ids generated, `gen_index` resolved to `generator_id`), and writing the
+  System back produces a 2.0 file.
+- Writers that need integer bus numbers (RAW, MATPOWER) use
+  `Bus.number` and assign unused numbers in list order when it is absent.
+
+### Added
+
+- `System.id` / `System.order` / `System.tags`, and `System.case_time` —
+  the point in time the network data represents, as ISO-8601 with partial
+  precision (`"2026"`, `"2026-08"`, `"2026-08-20T15:00+09:00"`), so a monthly
+  snapshot does not need a fabricated day. A time of day can have its UTC offset, so
+  cases from different time zones can be put in order; without one it is local time.
+- `System.get_element(id)` — cross-type lookup by unified id.
+- `System.update(id, **fields)` — change an element of any type by its id. The new
+  values are checked, and nothing changes if one is wrong.
+- `System.update_many({id: {field: value}})` — the same for several elements, of
+  any mix of types. One mistake leaves the whole system as it was.
+  Both raise `UpdateError`, a `ValueError` whose `errors` lists every mistake.
+- `System.change_id(old, new)` — change one id and every reference to it.
+- `System.add_tags(id, *tags)` and `System.remove_tags(id, *tags)` — change some
+  tags of an element and keep the others.
+- `System.find_by_tags(*tags, kind=None)` — the elements that have all of the tags,
+  on themselves or on a bus they are connected to.
+- `System.remove(*ids)` — remove elements of any type, all of them or none. It
+  refuses while an element that stays refers to one that would go.
+- `System.add_generator_cost(cost)` — checks the id and the generator first.
+- `System.elements()` — iterate over every element of every type.
+- `System.used_ids()` — every element id in the system.
+- `System.assign_ids()` — opt-in regeneration of all ids by the standard
+  rules, updating references and diagram keys consistently.
+- `System.validate()` now checks id syntax, system-wide id uniqueness,
+  GeneratorCost generator references, and the format and date of `case_time`.
+- **A file format no longer has to live in this package.** `ParserFactory.register()`
+  and `WriterFactory.register()` add one at runtime, and any installed distribution
+  advertising the `psforge_grid.formats` entry-point group is registered the first
+  time anything asks the factory a question. `available_formats()`,
+  `supported_extensions()` and `System.from_file()` all see what was registered.
+- `ParserFactory.plugin_errors()` / `WriterFactory.plugin_errors()` report entry
+  points that advertised a format and failed to load. A broken plugin does not stop
+  psforge working, but it is not swallowed either: the failure is kept and warned
+  about (`FormatPluginWarning`), so a missing format has a stated cause rather than
+  presenting as "unsupported file type".
+- Docstring examples run in CI (`pytest --doctest-modules src/`, #15) with a
+  root `conftest.py` injecting a small `system` into the doctest namespace.
+
+- `System.from_file()` and `System.from_dss()` take `strict=True`. A plugin
+  parser without the argument still works; asking it for `strict=True` raises.
+- OpenDSS: `System.parse_report` is filled. It lists elements that were skipped,
+  and warns about windings beyond the second, additional Vsources, and power
+  elements that are not read (PVSystem, Storage, and others).
+- Records that could not be read are announced with a `ParseWarning` when a file
+  is loaded, in every format. They were only in `parse_report.skipped`, and a
+  missing load or generator leaves nothing else to notice.
+- `System.validate()` runs when a file is loaded, and what it finds is announced
+  with a `ValidationWarning` (`psforge_grid.io.errors`). Apart from duplicate ids
+  (see Changed), the file is not refused and the data is kept as the file states it, also with `strict=True`.
+- The base case of a scenario file can be in any format `System.from_file()`
+  reads. Only psforge-grid JSON was accepted before.
+- `psforge-grid show` has the element types `shunts` and `generator_costs`, which
+  `all` now includes, and `--tag`, which finds elements as `System.find_by_tags()`
+  does.
+
+### Changed
+
+- **Elements are frozen.** Assigning to a field of a `Bus`, `Branch`, `Generator`,
+  `Load`, `Shunt` or `GeneratorCost` raises `dataclasses.FrozenInstanceError`. Use
+  `system.update("LD1", p_load=0.5)`, or `dataclasses.replace()` for an element
+  that is not in a system. An assignment used to skip every check, so `status=7`
+  or a broken id went unnoticed. `assign_ids()`, `assign_default_ratings()` and
+  `assign_default_reactances()` now put new elements in the system; an element
+  fetched before the call keeps its old values.
+- **The elements of a `System` are stored as tuples.** `system.loads.append(...)`,
+  `system.loads[0] = ...` and `system.loads = [...]` raise, because they skipped
+  the checks on ids and references. Use the `add_*()`, `update()`, `change_id()` and
+  `remove()` methods, or `dataclasses.replace(system, loads=[...])` for a changed
+  copy. `System(loads=[...])` still accepts lists; a list changed afterwards no
+  longer changes the system. Compare with a tuple: `system.loads == ()`.
+- **The elements of a `System` are always sorted by their `order`.** The field was
+  stored but never used, so `system.loads` and `order` could disagree. Lists,
+  written files and calculation rows now follow `order`; elements without one come
+  last, as they were given. Files that are read keep their order, because parsers
+  set `order` to the position in the file. An `order` that is not a number is
+  rejected.
+- `tags` of an element and `GeneratorCost.coefficients` are stored as tuples, so
+  their contents cannot be changed in place either. Lists are still accepted.
+  Compare with a tuple: `load.tags == ("area:west",)`.
+- **A file with a duplicate id, or two buses with the same number, is refused**
+  with a `DuplicateIdError` that names both places. References to such an id are
+  ambiguous. RAW and MATPOWER used to rename the second bus (`B5_2`) and attach
+  every reference to the first, without a word.
+- **`System.validate()` no longer reports a missing slack bus.** Only a power flow
+  needs one, so psforge-flow checks for it. `validate_detailed()` and
+  `psforge-grid validate` still mention it, as a warning instead of an error.
+- `ScenarioSet.resolve()` rejects values the element itself would reject, such
+  as `status=7` or `tap_ratio=0`, and names the scenario. They were applied
+  without a check, and `System.validate()` did not notice them either.
+- `ParseWarning` is issued for every built-in format, not only PSS/E RAW, and
+  points at the calling line.
+- `System.from_raw()`, `to_raw()` and the other per-format methods go through
+  `ParserFactory` / `WriterFactory`, as `from_file()` and `to_file()` do. A parser
+  registered in place of a built-in is therefore used by both.
+- Format selection reads from one registry instead of an `if/elif` chain. The list
+  of formats had been written out in three places -- the chain, a `_FORMATS` dict
+  the chain ignored, and a hardcoded list in `available_formats()` -- which could
+  disagree with each other.
+- **Extension matching is now case-insensitive.** `.RAW` and `.DSS` used to need
+  their own registry entries; one entry per format now covers every casing.
+  `supported_extensions()` therefore returns each extension once, lowercased,
+  rather than listing `raw` and `RAW` separately.
+
+- PSS/E RAW: `ParseWarning` (`psforge_grid.io.errors`) when part of a file is
+  ignored or not interpreted: transformer unit codes `CW`, `CZ` and `CM` other than
+  1, three-winding transformers, and blocks that are not read (switched shunts, DC
+  lines, FACTS, impedance correction, GNE, induction machines, switching devices).
+  The values read are unchanged. The same messages are in
+  `System.parse_report.warnings`, `System.validate_detailed()` and
+  `System.to_llm_context()`.
+
+### Fixed
+
+- **`psforge-grid diff` reported "No differences found" for files that differ.** It
+  compared a few fields of buses, branches and loads only. It now compares every
+  field of every element type and of the system itself. Values are no longer
+  rounded in the output, and differences under 1e-6 are no longer hidden. Files of
+  different formats show more changes than before, because a format that does not
+  store a field leaves it empty.
+- `psforge-grid show all -f json` prints one JSON object. It printed one per element
+  type, which no JSON parser reads.
+- `psforge-grid validate` exits with code 1 when it finds an error in every output
+  format. With `-f json` and `-f summary` it reported `FAILED` and exited with 0.
+- JSON and CSV output of the CLI is no longer broken at the terminal width, and
+  names with square brackets are printed as they are.
+- **PSS/E RAW v34: lines with a blank `NAME` were read as out of service**, with
+  a clean parse report. The record was taken for the v33 layout, so the status
+  came from a rating column. Affects 0.10.0 only; the layout now follows the
+  `REV` stated in the header.
+- `System.validate_detailed()`, and `psforge-grid validate` which uses it, did not
+  report what `System.validate()` finds: a file with broken references passed. These
+  are now errors.
+- `System.validate_detailed()` never reported a voltage above 1.2 pu as "very
+  high": the 1.1 pu check caught it first. It is now an error in strict mode.
+
+- PSS/E RAW v34: records under `SYSTEM SWITCHING DEVICE DATA` were taken for
+  transformer records.
+
+### Migration notes
+
+- Packages that depend on psforge-grid's data model must either migrate or cap
+  their requirement below 0.11.
+- Renames are deliberately loud: code using `branch.from_bus` or
+  `Bus(bus_id=1, ...)` fails with `AttributeError`/`TypeError` instead of
+  silently comparing an int to a string. Lookups are the exception:
+  `system.get_bus(14)` returns `None`, and has to become `system.get_bus("B14")`.
+- Scenario files are not migrated. One whose `match` names old fields or integer
+  buses still loads, but `ScenarioSet.resolve()` raises "No branches matched
+  criteria". Replace `{"from_bus": 1, "to_bus": 5}` with
+  `{"from_bus_id": "B1", "to_bus_id": "B5"}`, and `{"bus_id": 14}` with
+  `{"bus_id": "B14"}`.
+- Do not give a format 2.0 `.psfg.json` file to psforge-grid 0.10.0. It does not
+  refuse the file: it skips every element and returns an empty system, which only
+  `System.parse_report` shows. Convert shared files once every reader is on 0.11.
+
 ## [0.10.0] - 2026-09-16
 
 ### Added
@@ -140,8 +333,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `num_generator_costs` must be accessed without parentheses:
 
   ```python
-  system.num_buses()   # before
-  system.num_buses     # after
+  system.num_buses()  # before
+  system.num_buses  # after
   ```
 
   This aligns `System` with every other model in the package (`Bus.is_pq`,

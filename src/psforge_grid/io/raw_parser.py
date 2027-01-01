@@ -14,6 +14,27 @@ Architecture:
 
     Both use the same parsing logic internally.
 
+Identifier Generation (unified id scheme, grid 0.11.0):
+    Every parsed element receives a deterministic string ``id``: a type
+    prefix plus the 1-based order of appearance among the records of that
+    type that could be read (same input file, same ids):
+
+    - Bus: ``B{number}`` (e.g. ``B1`` from PSS/E bus number 1)
+    - Branch: ``BR{n}`` (BRANCH DATA and TRANSFORMER DATA share one sequence)
+    - Generator: ``G{n}`` / Load: ``LD{n}`` / Shunt: ``SH{n}``
+
+    Connectivity is deliberately not encoded in the id (it would duplicate
+    ``from_bus_id``/``to_bus_id`` and go stale on reconnection). Collisions
+    are resolved with :func:`~psforge_grid.models.identity.make_unique`
+    (suffix ``_2`` onward) as a safety net. Original source identifiers are
+    preserved in ``Bus.number``, ``Branch.circuit_id``,
+    ``Generator.machine_id``, ``Load.load_id`` and ``Shunt.shunt_id`` for
+    lossless round-trip.
+
+    A record that names a bus number with no BUS DATA record is kept, not
+    dropped: its reference is still written as ``B{number}``, and
+    :meth:`System.validate` reports it as a reference to a missing bus.
+
 How this parser was derived:
     Neither the Siemens PSS/E Program Operation Manual nor a PSS/E licence was
     used to write it. Nothing here is transcribed from Siemens documentation.
@@ -59,8 +80,14 @@ from __future__ import annotations
 import contextlib
 import math
 from pathlib import Path
+from typing import Any
 
-from psforge_grid.io.errors import FileFormatError, MalformedRecordError, UnsupportedVersionError
+from psforge_grid.io._finish_load import finish_load
+from psforge_grid.io._id_pool import IdPool
+from psforge_grid.io.errors import (
+    FileFormatError,
+    UnsupportedVersionError,
+)
 from psforge_grid.io.parse_report import ParseReportBuilder
 from psforge_grid.io.protocols import IParser
 from psforge_grid.models.branch import Branch
@@ -245,11 +272,11 @@ class RawParser(IParser):
     Example:
         >>> from psforge_grid.io.raw_parser import RawParser
         >>> parser = RawParser()
-        >>> system = parser.parse("ieee14.raw")
+        >>> system = parser.parse("ieee14.raw")  # doctest: +SKIP
         >>>
         >>> # Or use the convenience function:
         >>> from psforge_grid.io import parse_raw
-        >>> system = parse_raw("ieee14.raw")
+        >>> system = parse_raw("ieee14.raw")  # doctest: +SKIP
     """
 
     @property
@@ -297,6 +324,10 @@ def parse_raw(filepath: str | Path, *, strict: bool = False) -> System:
         - Empty lines and whitespace are handled automatically
         - Section markers ('0 /' or 'Q') denote end of data sections
         - Power values (MW, MVAr) are converted to per-unit on system base MVA
+        - Element ids are generated deterministically: type prefix plus
+          appearance order within the type (``B1``, ``BR1``, ``G1``, ...);
+          source identifiers are kept in
+          ``number``/``circuit_id``/``machine_id``/``load_id``/``shunt_id``
 
     See Also:
         - RawParser: Class implementing IParser interface
@@ -316,11 +347,6 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     if not filepath.exists():
         raise FileNotFoundError(f"File not found: {filepath}")
 
-    system = System()
-
-    # Set system name from filename
-    system.name = filepath.name
-
     builder = ParseReportBuilder(format="raw")
 
     try:
@@ -337,61 +363,49 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     sections = _split_sections(lines)
 
     # Parse CASE IDENTIFICATION section for base MVA and case title
-    base_mva, case_title = _parse_case_id(sections.get("CASE_ID", []), builder, str(filepath))
-    system.base_mva = base_mva
-    if case_title:
-        system.description = case_title
+    base_mva, case_title, revision = _parse_case_id(
+        sections.get("CASE_ID", []), builder, str(filepath)
+    )
+    ids = IdPool(str(filepath))
 
-    # Parse BUS DATA section
-    if "BUS_DATA" in sections:
-        system.buses = _parse_bus_data(sections["BUS_DATA"], builder)
+    # Buses first: every other element references them.
+    buses = _parse_bus_data(sections.get("BUS_DATA", []), builder, ids)
+    loads = _parse_load_data(sections.get("LOAD_DATA", []), base_mva, builder, ids)
+    shunts = _parse_fixed_shunt_data(sections.get("FIXED_SHUNT_DATA", []), base_mva, builder, ids)
+    generators = _parse_generator_data(sections.get("GENERATOR_DATA", []), base_mva, builder, ids)
+    branches = _parse_branch_data(sections.get("BRANCH_DATA", []), builder, ids, revision)
+    # Transformers (v34 format) are Branch elements too, so they continue the
+    # branch sequence.
+    branches += _parse_transformer_data(
+        sections.get("TRANSFORMER_DATA", []),
+        builder,
+        ids,
+        start_order=float(len(branches)) + 1.0,
+    )
 
-    # Parse LOAD DATA section
-    if "LOAD_DATA" in sections:
-        system.loads = _parse_load_data(sections["LOAD_DATA"], system.base_mva, builder)
+    _warn_unread_blocks(sections, builder)
 
-    # Parse FIXED SHUNT DATA section
-    if "FIXED_SHUNT_DATA" in sections:
-        system.shunts = _parse_fixed_shunt_data(
-            sections["FIXED_SHUNT_DATA"], system.base_mva, builder
-        )
-
-    # Parse GENERATOR DATA section
-    if "GENERATOR_DATA" in sections:
-        system.generators = _parse_generator_data(
-            sections["GENERATOR_DATA"], system.base_mva, builder
-        )
-
-    # Parse BRANCH DATA section
-    if "BRANCH_DATA" in sections:
-        system.branches = _parse_branch_data(sections["BRANCH_DATA"], builder)
-
-    # Parse TRANSFORMER DATA section (v34 format)
-    if "TRANSFORMER_DATA" in sections:
-        transformer_branches = _parse_transformer_data(sections["TRANSFORMER_DATA"], builder)
-        system.branches.extend(transformer_branches)
-
-    report = builder.build()
-    system.parse_report = report
-
-    if not system.buses:
+    if not buses:
         # An empty System is indistinguishable from a genuinely empty grid, and
         # whatever reads it next -- an LLM above all -- will analyse it as real.
+        report = builder.build()
         raise FileFormatError(
             f"no bus records could be read; the file does not look like a PSS/E RAW case "
             f"({report.records_read} records read, {report.skipped_count} skipped)",
             filepath=str(filepath),
         )
 
-    if strict and report.skipped:
-        first = report.skipped[0]
-        raise MalformedRecordError(
-            f"{report.skipped_count} record(s) could not be read; first: {first.reason}",
-            filepath=str(filepath),
-            line_no=first.line_no,
-        )
-
-    return system
+    system = System(
+        buses=buses,
+        branches=branches,
+        generators=generators,
+        loads=loads,
+        shunts=shunts,
+        base_mva=base_mva,
+        name=filepath.name,
+        description=case_title or None,
+    )
+    return finish_load(system, builder, filepath, strict=strict)
 
 
 #: Placeholder for the block after the header, whose identity is only known
@@ -424,6 +438,45 @@ _BLOCK_LABELS: tuple[tuple[str, str], ...] = (
     ("INDUCTION MACHINE DATA", "INDUCTION_MACHINE_DATA"),
 )
 
+#: v34 only, between BRANCH DATA and TRANSFORMER DATA. Kept out of
+#: :data:`_BLOCK_LABELS` because v33 files, whose blocks may be identified by
+#: order alone, do not have it.
+_SWITCHING_DEVICE_LABEL = ("SYSTEM SWITCHING DEVICE DATA", "SYSTEM_SWITCHING_DEVICE_DATA")
+
+#: Blocks that change the network solution but are not turned into elements.
+#: Area, zone, owner, transfer and line-grouping records do not, so leaving
+#: them out needs no warning.
+_UNREAD_NETWORK_BLOCKS = (
+    _SWITCHING_DEVICE_LABEL,
+    ("TWO-TERMINAL DC DATA", "TWO_TERMINAL_DC_DATA"),
+    ("VSC DC LINE DATA", "VSC_DC_DATA"),
+    ("IMPEDANCE CORRECTION DATA", "IMPEDANCE_CORRECTION_DATA"),
+    ("MULTI-TERMINAL DC DATA", "MULTI_TERMINAL_DC_DATA"),
+    ("FACTS DEVICE DATA", "FACTS_DATA"),
+    ("SWITCHED SHUNT DATA", "SWITCHED_SHUNT_DATA"),
+    ("GNE DEVICE DATA", "GNE_DATA"),
+    ("INDUCTION MACHINE DATA", "INDUCTION_MACHINE_DATA"),
+)
+
+
+def _warn_unread_blocks(
+    sections: dict[str, list[tuple[int, str]]], builder: ParseReportBuilder
+) -> None:
+    """Note every block that holds network data this parser does not read.
+
+    Args:
+        sections: Data blocks of the file, from :func:`_split_sections`.
+        builder: Report being filled for this parse run.
+    """
+    for label, name in _UNREAD_NETWORK_BLOCKS:
+        lines = sections.get(name)
+        if lines:
+            # Lines, not records: some of these records span several lines.
+            builder.warn(
+                f"{label}: not supported; {len(lines)} line(s) from line {lines[0][0]} "
+                "were ignored and are absent from the model"
+            )
+
 
 def _next_block(ended: str | None) -> str | None:
     """Return the block that follows ``ended``, or ``None`` at the end.
@@ -442,6 +495,8 @@ def _next_block(ended: str | None) -> str | None:
     """
     if ended is None:
         return None
+    if ended == _SWITCHING_DEVICE_LABEL[1]:
+        return "TRANSFORMER_DATA"
     names = [name for _, name in _BLOCK_LABELS]
     try:
         index = names.index(ended)
@@ -463,8 +518,9 @@ def _split_sections(lines: list[tuple[int, str]]) -> dict[str, list[tuple[int, s
         Mapping of block name to the numbered lines it contains. The case
         identification header is returned under ``"CASE_ID"``.
     """
-    markers = tuple((f"BEGIN {label}", name) for label, name in _BLOCK_LABELS)
-    end_markers = tuple((f"END OF {label}", name) for label, name in _BLOCK_LABELS)
+    labels = (*_BLOCK_LABELS, _SWITCHING_DEVICE_LABEL)
+    markers = tuple((f"BEGIN {label}", name) for label, name in labels)
+    end_markers = tuple((f"END OF {label}", name) for label, name in labels)
 
     sections: dict[str, list[tuple[int, str]]] = {}
     current_section: str | None = None
@@ -543,7 +599,7 @@ def _parse_case_id(
     lines: list[tuple[int, str]],
     builder: ParseReportBuilder,
     filepath: str,
-) -> tuple[float, str]:
+) -> tuple[float, str, int | None]:
     """Read the case identification header and check the file is one we can read.
 
     PSS/E RAW header (v33)::
@@ -558,7 +614,8 @@ def _parse_case_id(
         filepath: Path of the file, used in error messages.
 
     Returns:
-        ``(base_mva, case_title)``.
+        ``(base_mva, case_title, revision)``. ``revision`` is None when the
+        header does not state a readable one.
 
     Raises:
         FileFormatError: If the header is unreadable, if IC is not 0 (the file
@@ -569,6 +626,7 @@ def _parse_case_id(
     """
     base_mva = 100.0
     case_title = ""
+    revision: int | None = None
 
     if not lines:
         raise FileFormatError("the file has no case identification header", filepath=filepath)
@@ -634,10 +692,12 @@ def _parse_case_id(
             title_parts.append(stripped)
     case_title = " ".join(title_parts).strip()
 
-    return base_mva, case_title
+    return base_mva, case_title, revision
 
 
-def _parse_bus_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -> list[Bus]:
+def _parse_bus_data(
+    lines: list[tuple[int, str]], builder: ParseReportBuilder, ids: IdPool
+) -> list[Bus]:
     """Parse the BUS DATA block.
 
     Record layout (v33)::
@@ -651,12 +711,15 @@ def _parse_bus_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -
     Args:
         lines: Numbered lines of the block.
         builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Each bus gets ``B{number}``, and
+            ``ids.bus_map`` is filled for the blocks that reference buses.
 
     Returns:
         The buses that could be read. Records that could not are recorded in
         the report.
     """
     buses = []
+    order = 0.0
 
     for line_no, line in lines:
         if not line or _is_terminator(line):
@@ -664,7 +727,7 @@ def _parse_bus_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -
 
         try:
             fields = _split_fields(line)
-            bus_id = _required_int(fields, 0, "I")
+            number = _required_int(fields, 0, "I")
             base_kv = _required_float(fields, 2, "BASKV")
             bus_type = _required_int(fields, 3, "IDE")
             v_magnitude = _required_float(fields, 7, "VM")
@@ -674,8 +737,10 @@ def _parse_bus_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -
             continue
 
         name = fields[1] if len(fields) > 1 and fields[1] != "" else None
+        bus_id = ids.add_bus(number, line_no)
+        order += 1.0
         bus = Bus(
-            bus_id=bus_id,
+            bus_id,
             bus_type=bus_type,
             base_kv=base_kv,
             v_magnitude=v_magnitude,
@@ -684,6 +749,8 @@ def _parse_bus_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -
             zone=_optional_int(fields, 5, 1),
             v_max=_optional_number(fields, 9, 1.1),
             v_min=_optional_number(fields, 10, 0.9),
+            number=number,
+            order=order,
             name=name,
         )
         buses.append(bus)
@@ -693,7 +760,7 @@ def _parse_bus_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -
 
 
 def _parse_load_data(
-    lines: list[tuple[int, str]], base_mva: float, builder: ParseReportBuilder
+    lines: list[tuple[int, str]], base_mva: float, builder: ParseReportBuilder, ids: IdPool
 ) -> list[Load]:
     """Parse the LOAD DATA block.
 
@@ -705,11 +772,13 @@ def _parse_load_data(
         lines: Numbered lines of the block.
         base_mva: System base MVA, for the conversion to per-unit.
         builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Each load gets ``LD{n}``.
 
     Returns:
         The loads that could be read.
     """
     loads = []
+    order = 0.0
 
     for line_no, line in lines:
         if not line or _is_terminator(line):
@@ -717,20 +786,23 @@ def _parse_load_data(
 
         try:
             fields = _split_fields(line)
-            bus_id = _required_int(fields, 0, "I")
+            bus_num = _required_int(fields, 0, "I")
             p_load_mw = _required_float(fields, 5, "PL")
             q_load_mvar = _required_float(fields, 6, "QL")
         except _RecordError as exc:
             builder.skip(line_no, "LOAD DATA", str(exc), line)
             continue
 
+        order += 1.0
         loads.append(
             Load(
-                bus_id=bus_id,
+                ids.take(f"LD{int(order)}"),
+                bus_id=ids.bus_ref(bus_num),
                 p_load=p_load_mw / base_mva,
                 q_load=q_load_mvar / base_mva,
                 status=_optional_int(fields, 2, 1),
                 load_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                order=order,
             )
         )
         builder.record_read()
@@ -739,7 +811,7 @@ def _parse_load_data(
 
 
 def _parse_fixed_shunt_data(
-    lines: list[tuple[int, str]], base_mva: float, builder: ParseReportBuilder
+    lines: list[tuple[int, str]], base_mva: float, builder: ParseReportBuilder, ids: IdPool
 ) -> list[Shunt]:
     """Parse the FIXED SHUNT DATA block.
 
@@ -751,11 +823,13 @@ def _parse_fixed_shunt_data(
         lines: Numbered lines of the block.
         base_mva: System base MVA, for the conversion to per-unit.
         builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Each shunt gets ``SH{n}``.
 
     Returns:
         The shunts that could be read.
     """
     shunts = []
+    order = 0.0
 
     for line_no, line in lines:
         if not line or _is_terminator(line):
@@ -763,20 +837,23 @@ def _parse_fixed_shunt_data(
 
         try:
             fields = _split_fields(line)
-            bus_id = _required_int(fields, 0, "I")
+            bus_num = _required_int(fields, 0, "I")
             g_mw = _required_float(fields, 3, "GL")
             b_mvar = _required_float(fields, 4, "BL")
         except _RecordError as exc:
             builder.skip(line_no, "FIXED SHUNT DATA", str(exc), line)
             continue
 
+        order += 1.0
         shunts.append(
             Shunt(
-                bus_id=bus_id,
+                ids.take(f"SH{int(order)}"),
+                bus_id=ids.bus_ref(bus_num),
                 g_pu=g_mw / base_mva,
                 b_pu=b_mvar / base_mva,
                 status=_optional_int(fields, 2, 1),
                 shunt_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                order=order,
             )
         )
         builder.record_read()
@@ -785,7 +862,7 @@ def _parse_fixed_shunt_data(
 
 
 def _parse_generator_data(
-    lines: list[tuple[int, str]], base_mva: float, builder: ParseReportBuilder
+    lines: list[tuple[int, str]], base_mva: float, builder: ParseReportBuilder, ids: IdPool
 ) -> list[Generator]:
     """Parse the GENERATOR DATA block.
 
@@ -801,11 +878,13 @@ def _parse_generator_data(
         lines: Numbered lines of the block.
         base_mva: System base MVA, for the conversion to per-unit.
         builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Each generator gets ``G{n}``.
 
     Returns:
         The generators that could be read.
     """
     generators = []
+    order = 0.0
 
     for line_no, line in lines:
         if not line or _is_terminator(line):
@@ -813,7 +892,7 @@ def _parse_generator_data(
 
         try:
             fields = _split_fields(line)
-            bus_id = _required_int(fields, 0, "I")
+            bus_num = _required_int(fields, 0, "I")
             p_gen_mw = _required_float(fields, 2, "PG")
             q_gen_mvar = _required_float(fields, 3, "QG")
             v_setpoint = _required_float(fields, 6, "VS")
@@ -825,9 +904,11 @@ def _parse_generator_data(
         q_min_mvar = _optional_float(fields, 5, None)
         mbase = _optional_number(fields, 8, base_mva)
 
+        order += 1.0
         generators.append(
             Generator(
-                bus_id=bus_id,
+                ids.take(f"G{int(order)}"),
+                bus_id=ids.bus_ref(bus_num),
                 p_gen=p_gen_mw / base_mva,
                 q_gen=q_gen_mvar / base_mva,
                 v_setpoint=v_setpoint,
@@ -835,7 +916,8 @@ def _parse_generator_data(
                 q_min=q_min_mvar / base_mva if q_min_mvar is not None else None,
                 mbase=mbase,
                 status=_optional_int(fields, 14, 1),
-                gen_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                machine_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                order=order,
             )
         )
         builder.record_read()
@@ -843,7 +925,12 @@ def _parse_generator_data(
     return generators
 
 
-def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder) -> list[Branch]:
+def _parse_branch_data(
+    lines: list[tuple[int, str]],
+    builder: ParseReportBuilder,
+    ids: IdPool,
+    revision: int | None = None,
+) -> list[Branch]:
     """Parse the BRANCH DATA block (v33 and v34 layouts).
 
     The two layouts differ by one field::
@@ -851,17 +938,23 @@ def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder
         v33: I, J, CKT, R, X, B, RATEA, RATEB, RATEC, GI, BI, GJ, BJ, ST, ...
         v34: I, J, CKT, R, X, B, NAME, RATE1..RATE12, GI, BI, GJ, BJ, STAT, ...
 
-    v34 inserts ``NAME`` at index 6, so the layout is told apart by whether that
-    field reads as a number.
+    v34 inserts ``NAME`` at index 6. The header's REV says which layout applies.
+    The fields alone do not: a blank NAME looks like an omitted RATEA, and
+    reading a v34 record as v33 takes the status from a rating column, which
+    opens every line in the file. Without a REV, a NAME that is not a number or
+    a record longer than v33 allows (24 fields) means v34.
 
     Args:
         lines: Numbered lines of the block.
         builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Each branch gets ``BR{n}``.
+        revision: REV from the header, or None if it states none.
 
     Returns:
         The branches that could be read.
     """
     branches = []
+    order = 0.0
 
     for line_no, line in lines:
         if not line or _is_terminator(line):
@@ -869,8 +962,8 @@ def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder
 
         try:
             fields = _split_fields(line)
-            from_bus = _required_int(fields, 0, "I")
-            to_bus = _required_int(fields, 1, "J")
+            from_num = _required_int(fields, 0, "I")
+            to_num = _required_int(fields, 1, "J")
             r_pu = _required_float(fields, 3, "R")
             x_pu = _required_float(fields, 4, "X")
         except _RecordError as exc:
@@ -879,9 +972,8 @@ def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder
 
         b_pu = _optional_number(fields, 5, 0.0)
 
-        # v34 puts NAME where v33 puts RATEA; a non-numeric field 6 means v34.
-        is_v34 = False
-        if len(fields) > 6 and fields[6] != "":
+        is_v34 = revision == 34 or len(fields) > 24
+        if not is_v34 and len(fields) > 6 and fields[6] != "":
             try:
                 float(fields[6])
             except ValueError:
@@ -893,10 +985,12 @@ def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder
             rate = _optional_float(fields, rate_base + offset, None)
             rates.append(rate if rate is not None and rate > 0 else None)
 
+        order += 1.0
         branches.append(
             Branch(
-                from_bus=from_bus,
-                to_bus=to_bus,
+                ids.take(f"BR{int(order)}"),
+                from_bus_id=ids.bus_ref(from_num),
+                to_bus_id=ids.bus_ref(to_num),
                 r_pu=r_pu,
                 x_pu=x_pu,
                 b_pu=b_pu,
@@ -905,6 +999,7 @@ def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder
                 rate_c=rates[2],
                 status=_optional_int(fields, status_index, 1),
                 circuit_id=fields[2] if len(fields) > 2 and fields[2] != "" else "1",
+                order=order,
             )
         )
         builder.record_read()
@@ -912,8 +1007,94 @@ def _parse_branch_data(lines: list[tuple[int, str]], builder: ParseReportBuilder
     return branches
 
 
+def _optional_nonzero(fields: list[str], index: int) -> float | None:
+    """Read a field where absent, unreadable and 0 all mean "not given"."""
+    if len(fields) > index:
+        with contextlib.suppress(ValueError):
+            return float(fields[index]) or None
+    return None
+
+
+def _optional_positive(fields: list[str], index: int) -> float | None:
+    """Like :func:`_optional_nonzero`, with negative values "not given" too."""
+    value = _optional_nonzero(fields, index)
+    return value if value is not None and value > 0 else None
+
+
+def _float_or(fields: list[str], index: int, default: float) -> float:
+    """Read a field that may be absent. Present but unreadable raises ValueError."""
+    return float(fields[index]) if len(fields) > index else default
+
+
+class _RecordLines:
+    """Cursor over the lines of a block whose records span several lines."""
+
+    def __init__(self, lines: list[tuple[int, str]]) -> None:
+        self._lines = lines
+        self.position = 0
+
+    @property
+    def remaining(self) -> int:
+        """Number of lines from the current one to the end of the block."""
+        return len(self._lines) - self.position
+
+    @property
+    def current(self) -> tuple[int, str]:
+        """Line number and stripped text of the current line."""
+        line_no, text = self._lines[self.position]
+        return line_no, text.strip()
+
+    def next_fields(self) -> list[str]:
+        """Move to the next line, past one "@" comment, and split it.
+
+        Raises:
+            _RecordError: If the block ends first.
+        """
+        self.position += 1
+        if self.remaining > 0 and self.current[1].startswith("@"):
+            self.position += 1
+        if self.remaining <= 0:
+            raise _RecordError("the block ends in the middle of the record")
+        return _split_fields(self.current[1])
+
+
+#: What to report when a transformer uses an option that is read past.
+_TRANSFORMER_NOTES = {
+    "CW": "have CW other than 1. CW is not applied: tap_ratio is WINDV1/WINDV2 as written, "
+    "so it may not be in p.u. of the bus base voltages",
+    "CZ": "have CZ other than 1. CZ is not applied: r_pu and x_pu are the values as written, "
+    "so they may not be in p.u. on the system MVA base",
+    "CM": "have CM other than 1. CM is not applied: mag_g and mag_b are the values as written, "
+    "so they may not be in p.u. on the system MVA base",
+    "K": "have three windings. Only windings 1 and 2 were read, as a two-winding "
+    "transformer; the third winding is absent from the model",
+}
+
+
+def _unapplied_options(header: list[str]) -> list[str]:
+    """Return the :data:`_TRANSFORMER_NOTES` keys that apply to one transformer.
+
+    Args:
+        header: Fields of the first line of the record.
+    """
+    options = [
+        name
+        for name, index in (("CW", 4), ("CZ", 5), ("CM", 6))
+        if _optional_int(header, index, 1) != 1
+    ]
+    # With no magnetizing admittance there is nothing for CM to change.
+    if "CM" in options and not any(_optional_nonzero(header, i) for i in (7, 8)):
+        options.remove("CM")
+    if _optional_int(header, 2, 0) != 0:
+        options.append("K")
+    return options
+
+
 def _parse_transformer_data(
-    lines: list[tuple[int, str]], builder: ParseReportBuilder
+    lines: list[tuple[int, str]],
+    builder: ParseReportBuilder,
+    ids: IdPool,
+    start_order: float = 1.0,
 ) -> list[Branch]:
     """Parse TRANSFORMER DATA section (v34 format).
 
@@ -925,177 +1106,121 @@ def _parse_transformer_data(
     - (Optional Line 5: WINDV3, ... for 3-winding transformers)
 
     A transformer that runs off the end of the block, or whose records cannot be
-    read, is recorded in the report rather than dropped silently.
+    read, is recorded in the report rather than dropped silently. Options that
+    are not applied (CW, CZ, CM, a third winding) are noted there too, once per
+    option for the whole block.
 
     Args:
         lines: Numbered lines of the block.
         builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Transformers get ``BR{n}`` like
+            branches.
+        start_order: Order value for the first transformer; transformers
+            continue the branch order sequence.
 
     Returns:
         The transformers that could be read, as branches.
     """
-    branches = []
-    i = 0
+    cursor = _RecordLines(lines)
+    branches: list[Branch] = []
+    order = start_order
+    unapplied: dict[str, list[int]] = {name: [] for name in _TRANSFORMER_NOTES}
 
-    while i < len(lines):
-        record_line_no, line = lines[i]
-        line = line.strip()
-        if not line or line.startswith("@"):
-            i += 1
-            continue
+    while cursor.remaining > 0:
+        line_no, text = cursor.current
+        if text and not text.startswith("@"):
+            try:
+                values = _read_transformer(cursor, ids)
+                # A record the model rejects still uses up its position.
+                id_, position, order = ids.take(f"BR{int(order)}"), order, order + 1.0
+                branches.append(Branch(id_, order=position, **values))
+            except (_RecordError, ValueError) as exc:
+                builder.skip(line_no, "TRANSFORMER DATA", str(exc), text)
+            else:
+                builder.record_read()
+                for name in _unapplied_options(_split_fields(text)):
+                    unapplied[name].append(line_no)
+        cursor.position += 1
 
-        try:
-            # Line 1: Header with I, J, K, CKT, ...
-            fields1 = _split_fields(line)
-
-            from_bus = _required_int(fields1, 0, "I")
-            to_bus = _required_int(fields1, 1, "J")
-            k_bus = _required_int(fields1, 2, "K")  # 0 = two-winding
-            circuit_id = fields1[3] if len(fields1) > 3 and fields1[3] != "" else "1"
-
-            # MAG1 (magnetizing G) at position 7, MAG2 (magnetizing B) at position 8
-            mag_g = None
-            mag_b = None
-            if len(fields1) > 7:
-                with contextlib.suppress(ValueError):
-                    val = float(fields1[7])
-                    if val != 0.0:
-                        mag_g = val
-            if len(fields1) > 8:
-                with contextlib.suppress(ValueError):
-                    val = float(fields1[8])
-                    if val != 0.0:
-                        mag_b = val
-
-            # STAT is typically at position 11 in v34
-            status = 1
-            if len(fields1) > 11:
-                with contextlib.suppress(ValueError):
-                    status = int(fields1[11])
-
-            # Determine number of windings
-            is_three_winding = k_bus != 0
-            num_data_lines = 5 if is_three_winding else 4
-
-            # Check if we have enough lines
-            if i + num_data_lines - 1 >= len(lines):
-                builder.skip(
-                    record_line_no,
-                    "TRANSFORMER DATA",
-                    f"record needs {num_data_lines} lines but the block ends first",
-                    line,
-                )
-                break
-
-            # Line 2: Impedance data (R1-2, X1-2, SBASE1-2, ...)
-            i += 1
-            line2 = lines[i][1].strip()
-            if line2.startswith("@"):
-                i += 1
-                if i >= len(lines):
-                    break
-                line2 = lines[i][1].strip()
-
-            fields2 = _split_fields(line2)
-            r_pu = float(fields2[0]) if len(fields2) > 0 else 0.0
-            x_pu = float(fields2[1]) if len(fields2) > 1 else 0.0
-
-            # SBASE1-2 (transformer rated MVA) at position 2
-            sbase_mva = None
-            if len(fields2) > 2:
-                with contextlib.suppress(ValueError):
-                    val = float(fields2[2])
-                    if val > 0:
-                        sbase_mva = val
-
-            # Line 3: Winding 1 data (WINDV1, NOMV1, ANG1, RATE1-1, ...)
-            i += 1
-            line3 = lines[i][1].strip()
-            if line3.startswith("@"):
-                i += 1
-                if i >= len(lines):
-                    break
-                line3 = lines[i][1].strip()
-
-            fields3 = _split_fields(line3)
-            windv1 = float(fields3[0]) if len(fields3) > 0 else 1.0
-            nomv1 = None
-            if len(fields3) > 1:
-                with contextlib.suppress(ValueError):
-                    val = float(fields3[1])
-                    if val > 0:
-                        nomv1 = val
-            ang1_deg = float(fields3[2]) if len(fields3) > 2 else 0.0
-            ang1_rad = ang1_deg * math.pi / 180.0
-
-            # Rate from winding 1 data
-            rate_a = None
-            if len(fields3) > 3:
-                rate_val = float(fields3[3])
-                if rate_val > 0:
-                    rate_a = rate_val
-
-            # Line 4: Winding 2 data (WINDV2, NOMV2, ...)
-            i += 1
-            line4 = lines[i][1].strip()
-            if line4.startswith("@"):
-                i += 1
-                if i >= len(lines):
-                    break
-                line4 = lines[i][1].strip()
-
-            fields4 = _split_fields(line4)
-            windv2 = float(fields4[0]) if len(fields4) > 0 else 1.0
-            nomv2 = None
-            if len(fields4) > 1:
-                with contextlib.suppress(ValueError):
-                    val = float(fields4[1])
-                    if val > 0:
-                        nomv2 = val
-
-            # Calculate effective tap ratio
-            tap_ratio = windv1 / windv2 if windv2 != 0 else windv1
-
-            # Infer winding connection from shift angle
-            winding_connection = None
-            if abs(ang1_rad) > 0.1:  # ~5.7 degrees threshold
-                winding_connection = "delta-wye" if ang1_rad > 0 else "wye-delta"
-            # Note: wye-wye vs delta-delta cannot be distinguished from angle alone
-
-            # Skip winding 3 line for 3-winding transformers
-            if is_three_winding:
-                i += 1
-                line5 = lines[i][1].strip()
-                if line5.startswith("@"):
-                    i += 1
-
-            branch = Branch(
-                from_bus=from_bus,
-                to_bus=to_bus,
-                r_pu=r_pu,
-                x_pu=x_pu,
-                b_pu=0.0,  # Transformers have no line charging
-                tap_ratio=tap_ratio,
-                shift_angle=ang1_rad,
-                rate_a=rate_a,
-                status=status,
-                circuit_id=circuit_id,
-                winding_connection=winding_connection,
-                nomv_from=nomv1,
-                nomv_to=nomv2,
-                sbase_mva=sbase_mva,
-                mag_g=mag_g,
-                mag_b=mag_b,
-                is_xfmr=True,
+    for name, line_nos in unapplied.items():
+        if line_nos:
+            builder.warn(
+                f"TRANSFORMER DATA: {len(line_nos)} transformer(s), first at line "
+                f"{line_nos[0]}, {_TRANSFORMER_NOTES[name]}"
             )
-            branches.append(branch)
-            builder.record_read()
-
-            i += 1
-
-        except (_RecordError, IndexError, ValueError) as exc:
-            builder.skip(record_line_no, "TRANSFORMER DATA", str(exc) or type(exc).__name__, line)
-            i += 1
-            continue
 
     return branches
+
+
+def _read_transformer(cursor: _RecordLines, ids: IdPool) -> dict[str, Any]:
+    """Read one transformer, leaving the cursor on the last line of its record.
+
+    Args:
+        cursor: Positioned on the first line of the record.
+        ids: Id pool of this parse run.
+
+    Returns:
+        The :class:`Branch` fields of the transformer, except ``id`` and ``order``.
+
+    Raises:
+        _RecordError: If a required field is missing or the block ends first.
+        ValueError: If a field is present but unreadable.
+    """
+    # Line 1: I, J, K, CKT, CW, CZ, CM, MAG1, MAG2, NMETR, NAME, STAT, ...
+    header = _split_fields(cursor.current[1])
+    from_num = _required_int(header, 0, "I")
+    to_num = _required_int(header, 1, "J")
+    is_three_winding = _required_int(header, 2, "K") != 0
+    status = 1
+    if len(header) > 11:
+        with contextlib.suppress(ValueError):
+            status = int(header[11])
+
+    line_count = 5 if is_three_winding else 4
+    if cursor.remaining < line_count:
+        cursor.position += cursor.remaining  # nothing after this can be a whole record
+        raise _RecordError(f"record needs {line_count} lines but the block ends first")
+
+    # Line 2: R1-2, X1-2, SBASE1-2, ...
+    impedance = cursor.next_fields()
+    r_pu = _float_or(impedance, 0, 0.0)
+    x_pu = _float_or(impedance, 1, 0.0)
+
+    # Line 3: WINDV1, NOMV1, ANG1, RATE1-1, ...
+    winding1 = cursor.next_fields()
+    windv1 = _float_or(winding1, 0, 1.0)
+    shift_angle = _float_or(winding1, 2, 0.0) * math.pi / 180.0
+    rate_a = _float_or(winding1, 3, 0.0)
+
+    # Line 4: WINDV2, NOMV2, ...
+    winding2 = cursor.next_fields()
+    windv2 = _float_or(winding2, 0, 1.0)
+
+    # Line 5: WINDV3, ... Not modelled; the caller notes it in the report.
+    if is_three_winding:
+        cursor.next_fields()
+
+    # Wye-wye and delta-delta cannot be told apart from the angle alone.
+    winding_connection = None
+    if abs(shift_angle) > 0.1:  # ~5.7 degrees
+        winding_connection = "delta-wye" if shift_angle > 0 else "wye-delta"
+
+    return {
+        "from_bus_id": ids.bus_ref(from_num),
+        "to_bus_id": ids.bus_ref(to_num),
+        "r_pu": r_pu,
+        "x_pu": x_pu,
+        "b_pu": 0.0,  # Transformers have no line charging
+        "tap_ratio": windv1 / windv2 if windv2 != 0 else windv1,
+        "shift_angle": shift_angle,
+        "rate_a": rate_a if rate_a > 0 else None,
+        "status": status,
+        "circuit_id": header[3] if len(header) > 3 and header[3] != "" else "1",
+        "winding_connection": winding_connection,
+        "nomv_from": _optional_positive(winding1, 1),
+        "nomv_to": _optional_positive(winding2, 1),
+        "sbase_mva": _optional_positive(impedance, 2),
+        "mag_g": _optional_nonzero(header, 7),
+        "mag_b": _optional_nonzero(header, 8),
+        "is_xfmr": True,
+    }

@@ -11,7 +11,7 @@ Commands:
 
 Example:
     $ psforge-grid info ieee14.raw
-    $ psforge-grid show ieee14.raw bus 1
+    $ psforge-grid show ieee14.raw buses B1
     $ psforge-grid validate ieee14.raw --strict
 
 Note:

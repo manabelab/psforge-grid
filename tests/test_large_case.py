@@ -56,7 +56,9 @@ class TestLargeCaseParsing:
         assert len(activsg2000_system.get_slack_buses()) == 1
         assert len(activsg2000_system.get_pv_buses()) == 484
         assert len(activsg2000_system.get_pq_buses()) == 1515
-        assert activsg2000_system.get_slack_buses()[0].bus_id == 7098
+        slack = activsg2000_system.get_slack_buses()[0]
+        assert slack.id == "B7098"
+        assert slack.number == 7098
 
     def test_voltage_levels(self, activsg2000_system: System) -> None:
         """Transmission and generator-terminal voltage levels are preserved.
@@ -71,12 +73,33 @@ class TestLargeCaseParsing:
         """Bus area assignments survive parsing (the IEEE fixtures are single-area)."""
         assert sorted({bus.area for bus in activsg2000_system.buses}) == [1, 2, 3, 4, 5, 6, 7, 8]
 
-    def test_bus_id_range(self, activsg2000_system: System) -> None:
+    def test_bus_number_range(self, activsg2000_system: System) -> None:
         """Bus numbers are four-digit and non-contiguous, unlike the IEEE fixtures."""
-        bus_ids = [bus.bus_id for bus in activsg2000_system.buses]
-        assert min(bus_ids) == 1001
-        assert max(bus_ids) == 8160
-        assert len(set(bus_ids)) == 2000
+        numbers = [bus.number for bus in activsg2000_system.buses]
+        assert min(numbers) == 1001
+        assert max(numbers) == 8160
+        assert len(set(numbers)) == 2000
+
+    def test_ids_are_deterministic(self, activsg2000_system: System) -> None:
+        """A second parse yields the same id for every one of the 7104 elements."""
+        again = System.from_raw(ACTIVSG2000)
+        for kind in ("buses", "branches", "generators", "loads", "shunts"):
+            first = [element.id for element in getattr(activsg2000_system, kind)]
+            assert [element.id for element in getattr(again, kind)] == first, kind
+        assert len(activsg2000_system.used_ids()) == 7104
+
+    def test_ids_follow_file_order(self, activsg2000_system: System) -> None:
+        """Buses take their source number; everything else is numbered by position."""
+        assert [bus.id for bus in activsg2000_system.buses] == [
+            f"B{bus.number}" for bus in activsg2000_system.buses
+        ]
+        for prefix, kind in (("BR", "branches"), ("G", "generators"), ("LD", "loads")):
+            ids = [element.id for element in getattr(activsg2000_system, kind)]
+            assert ids == [f"{prefix}{i}" for i in range(1, len(ids) + 1)]
+
+    def test_references_resolve(self, activsg2000_system: System) -> None:
+        """validate() finds no duplicate id and no dangling reference at scale."""
+        assert activsg2000_system.validate() == []
 
     def test_transformer_and_line_split(self, activsg2000_system: System) -> None:
         """Transformer branches are distinguished from transmission lines."""
@@ -91,7 +114,7 @@ class TestLargeCaseParsing:
         assert len(activsg2000_system.generators) - len(in_service) == 112
 
     def test_nothing_is_skipped(self, activsg2000_system: System) -> None:
-        """All 7104 records read at this scale, with nothing dropped or warned about.
+        """All 7104 records read at this scale, with nothing skipped.
 
         The parser skips records it cannot read rather than inventing values for
         them, so on a file this size a silent regression would show up here as a
@@ -99,12 +122,20 @@ class TestLargeCaseParsing:
         """
         report = activsg2000_system.parse_report
         assert report is not None
-        assert report.is_clean, report.to_description()
+        assert report.skipped == (), report.to_description()
+        # The file has switched shunts, which are not supported yet.
+        (warning,) = report.warnings
+        assert warning.startswith("SWITCHED SHUNT DATA: not supported; 153 line(s)")
         assert report.records_read == 7104
 
     def test_shunt_buses(self, activsg2000_system: System) -> None:
         """Fixed shunts are attached to the right buses."""
-        assert [shunt.bus_id for shunt in activsg2000_system.shunts] == [2017, 2096, 3051, 8005]
+        assert [shunt.bus_id for shunt in activsg2000_system.shunts] == [
+            "B2017",
+            "B2096",
+            "B3051",
+            "B8005",
+        ]
 
 
 class TestLargeCaseTotals:
@@ -150,6 +181,7 @@ class TestLargeCaseRoundTrip:
         reparsed = System.from_raw(output)
 
         for original, written in zip(activsg2000_system.buses, reparsed.buses, strict=True):
-            assert written.bus_id == original.bus_id
+            assert written.id == original.id
+            assert written.number == original.number
             assert written.base_kv == pytest.approx(original.base_kv)
             assert written.v_magnitude == pytest.approx(original.v_magnitude, abs=1e-5)

@@ -13,13 +13,18 @@ Export Methods (write):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import inspect
+import math
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
+from psforge_grid.models import _system_checks, _system_text
 from psforge_grid.models.branch import Branch
 from psforge_grid.models.bus import Bus
 from psforge_grid.models.diagram import DiagramData
+from psforge_grid.models.errors import UpdateError
 from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
 from psforge_grid.models.load import Load
@@ -29,6 +34,92 @@ if TYPE_CHECKING:
     # Imported lazily: psforge_grid.io imports the models, so a runtime import
     # here would close the cycle.
     from psforge_grid.io.parse_report import ParseReport
+
+    Element = Bus | Branch | Generator | Load | Shunt | GeneratorCost
+    _Place = tuple[str, int]  # a field of the System, and the index in it
+    _E = TypeVar("_E", Bus, Branch, Generator, Load, Shunt, GeneratorCost)
+
+
+def _reference_fields(element: Element) -> tuple[str, ...]:
+    """Return the names of the fields that hold the id of another element."""
+    if isinstance(element, Bus):
+        return ()
+    if isinstance(element, Branch):
+        return ("from_bus_id", "to_bus_id")
+    return ("generator_id",) if isinstance(element, GeneratorCost) else ("bus_id",)
+
+
+def _references(element: Element) -> list[str]:
+    """Return the ids of the elements this one refers to."""
+    return [getattr(element, name) for name in _reference_fields(element)]
+
+
+#: What to call an element of each field in a message.
+_KINDS = {
+    "buses": "Bus",
+    "branches": "Branch",
+    "generators": "Generator",
+    "loads": "Load",
+    "shunts": "Shunt",
+    "generator_costs": "GeneratorCost",
+}
+
+
+def _not_one(id_: str, found: Sequence[_Place]) -> str:
+    """Say why an id that names no element, or several, cannot be used."""
+    if not found:
+        return f"No element with id {id_!r} in this system"
+    kinds = " and ".join(_KINDS[name] for name, _ in found)
+    return (
+        f"Id {id_!r} is used by {kinds}, so it is not clear which one to "
+        "change. Correct the data this system was made from"
+    )
+
+
+def _changed(
+    old: Element, changes: Mapping[str, Any], known_ids: Mapping[str, set[str]], errors: list[str]
+) -> Element:
+    """Return a checked copy of ``old`` with the new values, for System.update_many().
+
+    Args:
+        old: Element to start from.
+        changes: New values by field name.
+        known_ids: For each reference field, the ids it may name.
+        errors: Every mistake found is appended here. If there is one, the
+            returned element must not be used.
+    """
+    kind = type(old).__name__
+    names = [f.name for f in fields(old) if f.name != "id"]
+    if "id" in changes:
+        errors.append(
+            f"{kind} {old.id}: update() cannot change an id, because other "
+            "elements refer to it. Use change_id()"
+        )
+    unknown = [name for name in changes if name != "id" and name not in names]
+    if unknown:
+        errors.append(
+            f"{kind} {old.id}: no such field: {', '.join(unknown)}. "
+            f"Fields of {kind}: {', '.join(names)}"
+        )
+    errors += [
+        f"{kind} {old.id}: {name} {changes[name]!r} not in system"
+        for name, ids in known_ids.items()
+        if name in changes and changes[name] not in ids
+    ]
+    try:
+        return replace(old, **{name: changes[name] for name in names if name in changes})
+    except (TypeError, ValueError) as exc:
+        errors.append(f"{kind} {old.id}: {exc}")
+        return old
+
+
+def _sorted(elements: Iterable[Any]) -> tuple[Any, ...]:
+    """Sort elements by ``order``; those without one stay last, as they were."""
+    return tuple(sorted(elements, key=lambda e: math.inf if e.order is None else e.order))
+
+
+#: The fields of System that hold elements, in the order of System.elements().
+_ELEMENT_FIELDS = ("buses", "branches", "generators", "loads", "shunts", "generator_costs")
 
 
 @dataclass(repr=False)
@@ -40,17 +131,38 @@ class System:
     Hub & Spoke architecture for psforge ecosystem.
 
     Attributes:
-        buses: List of Bus objects representing network nodes
-        branches: List of Branch objects representing transmission lines/transformers
-        generators: List of Generator objects representing generation units
-        loads: List of Load objects representing electrical consumption
-        shunts: List of Shunt objects representing capacitors/reactors
-        generator_costs: List of GeneratorCost objects for OPF/UC formulations
+        buses: Bus objects representing network nodes
+        branches: Branch objects representing transmission lines/transformers
+        generators: Generator objects representing generation units
+        loads: Load objects representing electrical consumption
+        shunts: Shunt objects representing capacitors/reactors
+        generator_costs: GeneratorCost objects for OPF/UC formulations
         base_mva: System base MVA for per-unit conversion (default: 100.0)
         frequency_hz: System frequency [Hz] (default: None).
             50 Hz for Japan/Europe, 60 Hz for North America.
             None means the source format did not provide this information.
         name: System name (optional, default: empty string)
+        id: Case identifier (default: None). Same character set as element
+            ids (``[A-Za-z0-9_]+``); a natural primary key when systems are
+            stored in a database. Never auto-generated — case identity is
+            the user's decision.
+        order: Sort order within a collection of cases (default: None).
+        tags: Attribute/grouping tags. Hierarchies use the ``"key:value"``
+            convention, e.g. ``["area:west", "study:2030peak"]``.
+        case_time: Point in time this network data represents (default: None).
+            ISO-8601 with partial precision allowed: ``"2026"``, ``"2026-08"``,
+            ``"2026-08-20"``, ``"2026-08-20T15:00"``, or with the UTC offset
+            ``"2026-08-20T15:00+09:00"`` (``+00:00`` for UTC). A string rather
+            than a datetime because "the August 2026 snapshot" has no meaningful
+            day or hour. Without an offset the value is local time of the
+            system. That is enough while all cases are in one time zone. Write
+            the offset when cases from several time zones are compared, or for
+            the hour that is repeated when daylight saving time ends.
+            To sort cases that all have a time of day, compare
+            ``datetime.fromisoformat(case_time)``, not the strings:
+            ``"2026-08-20T15:00+09:00"`` is earlier than
+            ``"2026-08-20T10:00+00:00"``. Give all of them an offset or none:
+            Python raises ``TypeError`` when it orders one with and one without.
         description: Free-text description providing context about the system.
             For LLM-friendly output.
         diagram_schematic: Schematic single-line diagram layout data.
@@ -62,29 +174,49 @@ class System:
             None if the source format does not provide geographic data.
 
     Note:
+        - The element fields (``buses`` ... ``generator_costs``) are stored as
+          tuples and cannot be assigned to afterwards. Change them with
+          ``add_*()``, :meth:`update`, :meth:`change_id` and :meth:`remove`,
+          which check the ids and references. Lists are accepted here, and are
+          not checked against each other: see :meth:`validate`
+        - The elements of each type are always sorted by ``order``; there is no
+          second order to keep track of. Lists shown, rows written to a file and
+          the bus rows of a calculation all follow it. Elements with the same
+          ``order``, or with none, keep the order they were given in, and those
+          with none come last. To move an element, change its ``order``:
+          ``system.update("B9", order=2.5)``
+        - ``dataclasses.replace(system, loads=[...])`` makes a changed copy. The
+          copy shares the diagrams, and starts without the recorded
+          :meth:`assumptions`
         - All per-unit values in components are based on base_mva
         - This class serves as the primary interface between I/O parsers and analysis algorithms
-        - Use helper methods to query components by bus ID
+        - Every element carries a unified ``id`` (unique string across the
+          whole system); use helper methods to query components by id
 
     Example:
         >>> from psforge_grid.models import System, Bus, Branch, Generator, Load
         >>> system = System(
-        ...     buses=[Bus(1, bus_type=3), Bus(2, bus_type=1)],
-        ...     branches=[Branch(1, 2, r_pu=0.01, x_pu=0.1)],
-        ...     generators=[Generator(bus_id=1, p_gen=1.0)],
-        ...     loads=[Load(bus_id=2, p_load=0.8, q_load=0.2)]
+        ...     buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1)],
+        ...     branches=[Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1)],
+        ...     generators=[Generator("G1", bus_id="B1", p_gen=1.0)],
+        ...     loads=[Load("LD1", bus_id="B2", p_load=0.8, q_load=0.2)],
+        ...     case_time="2026-08",
         ... )
     """
 
-    buses: list[Bus] = field(default_factory=list)
-    branches: list[Branch] = field(default_factory=list)
-    generators: list[Generator] = field(default_factory=list)
-    loads: list[Load] = field(default_factory=list)
-    shunts: list[Shunt] = field(default_factory=list)
-    generator_costs: list[GeneratorCost] = field(default_factory=list)
+    buses: Sequence[Bus] = ()
+    branches: Sequence[Branch] = ()
+    generators: Sequence[Generator] = ()
+    loads: Sequence[Load] = ()
+    shunts: Sequence[Shunt] = ()
+    generator_costs: Sequence[GeneratorCost] = ()
     base_mva: float = 100.0
     frequency_hz: float | None = None
     name: str = ""
+    id: str | None = None
+    order: float | None = None
+    tags: list[str] = field(default_factory=list)
+    case_time: str | None = None
     description: str | None = None
     diagram_schematic: DiagramData | None = None
     diagram_geographic: DiagramData | None = None
@@ -92,6 +224,26 @@ class System:
     #: ``None`` for a System built in memory. See
     #: :class:`~psforge_grid.io.parse_report.ParseReport`.
     parse_report: ParseReport | None = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Store elements as sorted tuples, and refuse to exchange them afterwards.
+
+        Appending to ``system.loads`` or assigning a new list to it would skip
+        the checks on ids and references.
+        """
+        if name in _ELEMENT_FIELDS:
+            if name in self.__dict__:
+                raise AttributeError(
+                    f"System.{name} cannot be assigned to. Use the add_*(), update(), change_id() "
+                    f"and remove() methods, or make a new system with "
+                    f"dataclasses.replace(system, {name}=[...])."
+                )
+            value = _sorted(value)
+        super().__setattr__(name, value)
+
+    def _set_elements(self, name: str, elements: Iterable[Any]) -> None:
+        """Exchange the elements of one type. The caller has checked them."""
+        self.__dict__[name] = _sorted(elements)
 
     def __repr__(self) -> str:
         """Return a one-line summary instead of dumping every component.
@@ -104,7 +256,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=1)], name="demo")
+            >>> System(buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1)], name="demo")
             <System 'demo' buses=2 branches=0 generators=0 loads=0 shunts=0 base_mva=100.0>
             >>> System()
             <System buses=0 branches=0 generators=0 loads=0 shunts=0 base_mva=100.0>
@@ -149,17 +301,14 @@ class System:
             MalformedRecordError: If ``strict`` is set and a record is unreadable
 
         Example:
-            >>> system = System.from_raw("ieee14.raw")
-            >>> print(f"Loaded {system.num_buses} buses")
+            >>> system = System.from_raw("ieee14.raw")  # doctest: +SKIP
+            >>> print(f"Loaded {system.num_buses} buses")  # doctest: +SKIP
 
         See Also:
             - from_file(): Auto-detect format from extension
             - parse_raw(): Standalone function alternative
         """
-        # Lazy import to avoid circular dependency
-        from psforge_grid.io.raw_parser import parse_raw
-
-        return parse_raw(filepath, strict=strict)
+        return _read(filepath, strict=strict, format_type="raw")
 
     @classmethod
     def from_matpower(cls, filepath: str | Path, *, strict: bool = False) -> System:
@@ -181,21 +330,18 @@ class System:
             ValueError: If the file format is invalid or cannot be parsed
 
         Example:
-            >>> system = System.from_matpower("case14.m")
-            >>> print(f"Loaded {system.num_buses} buses")
+            >>> system = System.from_matpower("case14.m")  # doctest: +SKIP
+            >>> print(f"Loaded {system.num_buses} buses")  # doctest: +SKIP
 
         See Also:
             - from_raw(): Load PSS/E RAW format
             - from_file(): Auto-detect format from extension
             - parse_matpower(): Standalone function alternative
         """
-        # Lazy import to avoid circular dependency
-        from psforge_grid.io.matpower_parser import parse_matpower
-
-        return parse_matpower(filepath, strict=strict)
+        return _read(filepath, strict=strict, format_type="matpower")
 
     @classmethod
-    def from_dss(cls, filepath: str | Path) -> System:
+    def from_dss(cls, filepath: str | Path, *, strict: bool = False) -> System:
         """Create a System from an OpenDSS .dss file.
 
         Factory method for creating System instances from OpenDSS script
@@ -203,25 +349,25 @@ class System:
 
         Args:
             filepath: Path to the .dss file
+            strict: Raise instead of skipping when any element cannot be read.
 
         Returns:
             System object containing all parsed power system data
 
         Raises:
             FileNotFoundError: If the specified file does not exist
-            ValueError: If the file cannot be compiled by OpenDSS
+            FileFormatError: If the file cannot be compiled by OpenDSS
+            MalformedRecordError: If ``strict`` is set and an element is unreadable
 
         Example:
-            >>> system = System.from_dss("network.dss")
-            >>> print(f"Loaded {system.num_buses} buses")
+            >>> system = System.from_dss("network.dss")  # doctest: +SKIP
+            >>> print(f"Loaded {system.num_buses} buses")  # doctest: +SKIP
 
         See Also:
             - from_file(): Auto-detect format from extension
             - parse_dss(): Standalone function alternative
         """
-        from psforge_grid.io.dss_parser import parse_dss
-
-        return parse_dss(filepath)
+        return _read(filepath, strict=strict, format_type="dss")
 
     @classmethod
     def from_json(cls, filepath: str | Path, *, strict: bool = False) -> System:
@@ -233,6 +379,7 @@ class System:
 
         Args:
             filepath: Path to the .psfg.json file
+            strict: Raise instead of skipping when any element cannot be read.
 
         Returns:
             System object containing all parsed power system data
@@ -242,15 +389,13 @@ class System:
             ValueError: If the file is not a valid psforge-grid JSON file
 
         Example:
-            >>> system = System.from_json("ieee14.psfg.json")
+            >>> system = System.from_json("ieee14.psfg.json")  # doctest: +SKIP
 
         See Also:
             - from_file(): Auto-detect format from extension
             - parse_json(): Standalone function alternative
         """
-        from psforge_grid.io.json_parser import parse_json
-
-        return parse_json(filepath, strict=strict)
+        return _read(filepath, strict=strict, format_type="json")
 
     # =========================================================================
     # Export methods (write to file)
@@ -263,15 +408,15 @@ class System:
             filepath: Output file path (.raw)
 
         Example:
-            >>> system.to_raw("output.raw")
+            >>> system.to_raw(tmp_path / "output.raw")
 
         See Also:
             - to_file(): Auto-detect format from extension
             - write_raw(): Standalone function alternative
         """
-        from psforge_grid.io.raw_writer import write_raw
+        from psforge_grid.io.factories import WriterFactory
 
-        write_raw(self, filepath)
+        WriterFactory.create("raw").write(self, filepath)
 
     def to_matpower(self, filepath: str | Path) -> None:
         """Export this System to a MATPOWER .m file.
@@ -280,15 +425,15 @@ class System:
             filepath: Output file path (.m)
 
         Example:
-            >>> system.to_matpower("output.m")
+            >>> system.to_matpower(tmp_path / "output.m")
 
         See Also:
             - to_file(): Auto-detect format from extension
             - write_matpower(): Standalone function alternative
         """
-        from psforge_grid.io.matpower_writer import write_matpower
+        from psforge_grid.io.factories import WriterFactory
 
-        write_matpower(self, filepath)
+        WriterFactory.create("matpower").write(self, filepath)
 
     def to_dss(self, filepath: str | Path) -> None:
         """Export this System to an OpenDSS .dss file.
@@ -297,15 +442,15 @@ class System:
             filepath: Output file path (.dss)
 
         Example:
-            >>> system.to_dss("output.dss")
+            >>> system.to_dss(tmp_path / "output.dss")
 
         See Also:
             - to_file(): Auto-detect format from extension
             - write_dss(): Standalone function alternative
         """
-        from psforge_grid.io.dss_writer import write_dss
+        from psforge_grid.io.factories import WriterFactory
 
-        write_dss(self, filepath)
+        WriterFactory.create("dss").write(self, filepath)
 
     def to_json(
         self,
@@ -320,15 +465,15 @@ class System:
             omit_none: If True, omit fields with None values (default: True)
 
         Example:
-            >>> system.to_json("output.psfg.json")
+            >>> system.to_json(tmp_path / "output.psfg.json")
 
         See Also:
             - to_file(): Auto-detect format from extension
             - write_json(): Standalone function alternative
         """
-        from psforge_grid.io.json_writer import write_json
+        from psforge_grid.io.factories import WriterFactory
 
-        write_json(self, filepath, omit_none=omit_none)
+        WriterFactory.create("json", omit_none=omit_none).write(self, filepath)
 
     def to_file(self, filepath: str | Path) -> None:
         """Export this System to a file, auto-detecting format from extension.
@@ -340,8 +485,8 @@ class System:
             ValueError: If the file extension is not recognized
 
         Example:
-            >>> system.to_file("output.raw")   # PSS/E format
-            >>> system.to_file("output.m")     # MATPOWER format
+            >>> system.to_file(tmp_path / "output.raw")   # PSS/E format
+            >>> system.to_file(tmp_path / "output.m")     # MATPOWER format
 
         See Also:
             - to_raw(), to_matpower(), to_dss(): Explicit format
@@ -357,165 +502,534 @@ class System:
     # =========================================================================
 
     @classmethod
-    def from_file(cls, filepath: str | Path) -> System:
+    def from_file(cls, filepath: str | Path, *, strict: bool = False) -> System:
         """Create a System from a power system data file.
 
         Factory method that auto-detects the file format based on extension
-        and uses the appropriate parser. Supports PSS/E RAW and future formats.
+        and uses the appropriate parser, including formats added by plugins.
 
         Args:
             filepath: Path to the data file (extension determines format)
+            strict: Raise instead of skipping when any record cannot be read.
 
         Returns:
             System object containing all parsed power system data
 
         Raises:
             FileNotFoundError: If the specified file does not exist
-            ValueError: If the file format is not recognized or invalid
+            ValueError: If the file format is not recognized or invalid, or if
+                ``strict`` is set for a plugin format that does not support it
+            MalformedRecordError: If ``strict`` is set and a record is unreadable
 
         Example:
-            >>> system = System.from_file("ieee14.raw")  # PSS/E format
-            >>> system = System.from_file("case9.m")    # MATPOWER (future)
+            >>> system = System.from_file("ieee14.raw")  # doctest: +SKIP
+            >>> system = System.from_file("case9.m")    # doctest: +SKIP
 
         See Also:
             - from_raw(): Explicit PSS/E format loading
             - ParserFactory: Direct parser access
         """
-        # Lazy import to avoid circular dependency
-        from psforge_grid.io.factories import ParserFactory
-
-        parser = ParserFactory.from_path(filepath)
-        return parser.parse(filepath)
+        return _read(filepath, strict=strict)
 
     # =========================================================================
     # Modification methods (validated)
     # =========================================================================
 
+    def _check_new_id(self, id_: str) -> None:
+        """Reject an element id that is already used anywhere in this system.
+
+        Ids are unique across the whole system, all element types combined,
+        so a Bus and a Generator can never share an id either.
+        """
+        if id_ in self.used_ids():
+            raise ValueError(
+                f"Element id {id_!r} already exists in this system. "
+                "Ids are unique across all element types; choose another id."
+            )
+
+    def _check_bus_exists(self, bus_id: str) -> None:
+        """Reject a reference to a bus that is not in this system."""
+        if not any(bus.id == bus_id for bus in self.buses):
+            raise ValueError(
+                f"Bus {bus_id!r} not found in system. Add the bus first with add_bus()."
+            )
+
     def add_bus(self, bus: Bus) -> None:
         """Add a bus with validation.
 
-        Validates that the bus ID does not already exist in the system
-        before adding. Use this method instead of direct list append
-        for safer system modification.
+        Validates that the bus id is not already used anywhere in the
+        system before adding.
 
         Args:
             bus: Bus to add
 
         Raises:
-            ValueError: If bus_id already exists in the system.
+            ValueError: If the id already exists in the system.
 
         Example:
-            >>> system.add_bus(Bus(bus_id=15, bus_type=1, base_kv=33.0))
+            >>> system.add_bus(Bus("B15", bus_type=1, base_kv=33.0))
         """
-        if any(b.bus_id == bus.bus_id for b in self.buses):
-            raise ValueError(
-                f"Bus {bus.bus_id} already exists. "
-                f"Use a unique bus_id (current max: {max(b.bus_id for b in self.buses)})."
-            )
-        self.buses.append(bus)
+        self._check_new_id(bus.id)
+        self._set_elements("buses", (*self.buses, bus))
 
     def add_branch(self, branch: Branch) -> None:
         """Add a branch with validation.
 
-        Validates that both from_bus and to_bus exist in the system
-        before adding.
+        Validates that the branch id is unused and that both terminal buses
+        exist in the system before adding.
 
         Args:
             branch: Branch to add
 
         Raises:
-            ValueError: If from_bus or to_bus not found in system.
+            ValueError: If the id already exists, or if from_bus_id or
+                to_bus_id is not found in the system.
 
         Example:
-            >>> system.add_branch(Branch(from_bus=14, to_bus=15, r_pu=0.01, x_pu=0.05))
+            >>> system.add_branch(Branch("BR9", "B1", "B2", r_pu=0.01, x_pu=0.05))
         """
-        bus_ids = {b.bus_id for b in self.buses}
-        if branch.from_bus not in bus_ids:
+        self._check_new_id(branch.id)
+        bus_ids = {b.id for b in self.buses}
+        if branch.from_bus_id not in bus_ids:
             raise ValueError(
-                f"from_bus {branch.from_bus} not found in system. "
-                f"Available bus IDs: {sorted(bus_ids)}"
+                f"from_bus_id {branch.from_bus_id!r} not found in system. "
+                f"Available bus ids: {sorted(bus_ids)}"
             )
-        if branch.to_bus not in bus_ids:
+        if branch.to_bus_id not in bus_ids:
             raise ValueError(
-                f"to_bus {branch.to_bus} not found in system. Available bus IDs: {sorted(bus_ids)}"
+                f"to_bus_id {branch.to_bus_id!r} not found in system. "
+                f"Available bus ids: {sorted(bus_ids)}"
             )
-        self.branches.append(branch)
+        self._set_elements("branches", (*self.branches, branch))
 
     def add_generator(self, generator: Generator) -> None:
         """Add a generator with validation.
 
-        Validates that the generator's bus_id exists in the system.
+        Validates that the generator id is unused and that its bus exists
+        in the system.
 
         Args:
             generator: Generator to add
 
         Raises:
-            ValueError: If bus_id not found in system.
+            ValueError: If the id already exists, or if bus_id is not
+                found in the system.
 
         Example:
-            >>> system.add_generator(Generator(bus_id=15, p_gen=0.5, gen_id="PV1"))
+            >>> system.add_generator(Generator("G9", bus_id="B2", p_gen=0.5))
         """
-        if not any(b.bus_id == generator.bus_id for b in self.buses):
-            raise ValueError(
-                f"Bus {generator.bus_id} not found in system. Add the bus first with add_bus()."
-            )
-        self.generators.append(generator)
+        self._check_new_id(generator.id)
+        self._check_bus_exists(generator.bus_id)
+        self._set_elements("generators", (*self.generators, generator))
 
     def add_shunt(self, shunt: Shunt) -> None:
         """Add a shunt device with validation.
 
-        Validates that the shunt's bus_id exists in the system.
+        Validates that the shunt id is unused and that its bus exists in
+        the system.
 
         Args:
             shunt: Shunt to add
 
         Raises:
-            ValueError: If bus_id not found in system.
+            ValueError: If the id already exists, or if bus_id is not
+                found in the system.
 
         Example:
-            >>> system.add_shunt(Shunt(bus_id=15, b_pu=0.05))
+            >>> system.add_shunt(Shunt("SH9", bus_id="B2", b_pu=0.05))
         """
-        if not any(b.bus_id == shunt.bus_id for b in self.buses):
-            raise ValueError(
-                f"Bus {shunt.bus_id} not found in system. Add the bus first with add_bus()."
-            )
-        self.shunts.append(shunt)
+        self._check_new_id(shunt.id)
+        self._check_bus_exists(shunt.bus_id)
+        self._set_elements("shunts", (*self.shunts, shunt))
 
     def add_load(self, load: Load) -> None:
         """Add a load with validation.
 
-        Validates that the load's bus_id exists in the system.
+        Validates that the load id is unused and that its bus exists in
+        the system.
 
         Args:
             load: Load to add
 
         Raises:
-            ValueError: If bus_id not found in system.
+            ValueError: If the id already exists, or if bus_id is not
+                found in the system.
 
         Example:
-            >>> system.add_load(Load(bus_id=15, p_load=0.3, q_load=0.1))
+            >>> system.add_load(Load("LD9", bus_id="B2", p_load=0.3, q_load=0.1))
         """
-        if not any(b.bus_id == load.bus_id for b in self.buses):
+        self._check_new_id(load.id)
+        self._check_bus_exists(load.bus_id)
+        self._set_elements("loads", (*self.loads, load))
+
+    def add_generator_cost(self, cost: GeneratorCost) -> None:
+        """Add a generator cost with validation.
+
+        Validates that the id is unused and that the generator exists in the
+        system before adding.
+
+        Args:
+            cost: GeneratorCost to add
+
+        Raises:
+            ValueError: If the id already exists, or if generator_id is not
+                found in the system.
+
+        Example:
+            >>> system.add_generator_cost(
+            ...     GeneratorCost("GC9", generator_id="G1", model=2, coefficients=[20.0, 0.0])
+            ... )
+        """
+        self._check_new_id(cost.id)
+        if not any(gen.id == cost.generator_id for gen in self.generators):
             raise ValueError(
-                f"Bus {load.bus_id} not found in system. Add the bus first with add_bus()."
+                f"Generator {cost.generator_id!r} not found in system. "
+                "Add the generator first with add_generator()."
             )
-        self.loads.append(load)
+        self._set_elements("generator_costs", (*self.generator_costs, cost))
+
+    def remove(self, *element_ids: str) -> tuple[Element, ...]:
+        """Remove elements by id, all of them or none.
+
+        An element that others refer to can only be removed together with them:
+        a bus with its branches, generators, loads and shunts, a generator with
+        its costs. Positions and labels in the diagrams are removed too.
+
+        To take an element out of service instead, use
+        ``system.update(id, status=0)``.
+
+        Args:
+            *element_ids: Ids of the elements to remove.
+
+        Returns:
+            The removed elements, in the order of the ids.
+
+        Raises:
+            UpdateError: If an id is unknown or used twice, or if an element
+                that stays refers to one that would go.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1)],
+            ...     loads=[Load("LD1", bus_id="B2", p_load=0.3)],
+            ... )
+            >>> system.remove("B2")
+            Traceback (most recent call last):
+            ...
+            psforge_grid.models.errors.UpdateError: Load LD1 refers to 'B2'. Remove it too, or connect it elsewhere first
+            >>> [element.id for element in system.remove("B2", "LD1")]
+            ['B2', 'LD1']
+        """
+        places = self._places(element_ids)
+        gone = set(places)
+        errors = [_not_one(id_, found) for id_, found in places.items() if len(found) != 1]
+        errors += [
+            f"{type(element).__name__} {element.id} refers to {target!r}. "
+            "Remove it too, or connect it elsewhere first"
+            for element in self.elements()
+            if element.id not in gone
+            for target in dict.fromkeys(_references(element))
+            if target in gone
+        ]
+        if errors:
+            raise UpdateError(errors)
+
+        removed = tuple(getattr(self, name)[i] for ((name, i),) in places.values())
+        for name in {name for ((name, _),) in places.values()}:
+            self._set_elements(name, (e for e in getattr(self, name) if e.id not in gone))
+        for diagram in (self.diagram_schematic, self.diagram_geographic):
+            if diagram is None:
+                continue
+            for keyed in (diagram.bus_positions, diagram.branch_routes):
+                for id_ in gone & keyed.keys():
+                    del keyed[id_]
+            diagram.labels[:] = [label for label in diagram.labels if label.element_id not in gone]
+        return removed
+
+    def update(self, element_id: str, /, **changes: Any) -> Element:
+        """Change fields of one element, found by its id.
+
+        Elements cannot be assigned to directly: ``load.p_load = 0.5`` raises.
+        This builds a new element from the old one and puts it in the same
+        place (another one if ``order`` changes), so the element's own checks run
+        on the new values. One method serves every element type because ids are
+        unique across all of them.
+
+        Nothing is changed if any check fails. An element fetched earlier keeps
+        its old values; use the returned one.
+
+        Args:
+            element_id: Id of the element to change.
+            **changes: New values by field name. ``id`` cannot be changed here,
+                because other elements refer to it (see :meth:`change_id`).
+
+        Returns:
+            The new element.
+
+        Raises:
+            UpdateError: If no element or more than one has this id, if the
+                element has no such field, if the element rejects a value, or if
+                a bus or generator reference names something not in the system.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)], loads=[Load("LD1", bus_id="B1", p_load=0.3)]
+            ... )
+            >>> system.update("LD1", p_load=0.5, q_load=0.1).p_load
+            0.5
+            >>> system.get_element("LD1").q_load
+            0.1
+        """
+        return self.update_many({element_id: changes})[element_id]
+
+    def update_many(self, changes: Mapping[str, Mapping[str, Any]]) -> dict[str, Element]:
+        """Change fields of several elements at once, all of them or none.
+
+        Works like :meth:`update` for each id. Element types can be mixed. Every
+        new element is built and checked before the first one is put in place,
+        so a mistake in one leaves the whole system as it was.
+
+        Each element gets its own new values. In some database libraries a
+        method of this name applies one change to everything that matches a
+        filter; to do that here, build the mapping with a comprehension, as in
+        the last example.
+
+        Args:
+            changes: New values by field name, for each element id.
+
+        Returns:
+            The new elements by id.
+
+        Raises:
+            UpdateError: As for :meth:`update`. All changes are checked first:
+                the message shows the first few mistakes, and ``errors`` lists
+                every one. It is a ``ValueError``.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load, Generator
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)],
+            ...     generators=[Generator("G1", bus_id="B1", p_gen=0.3)],
+            ...     loads=[Load("LD1", bus_id="B1", p_load=0.3)],
+            ... )
+            >>> new = system.update_many({"LD1": {"p_load": 0.5}, "G1": {"p_gen": 0.5}})
+            >>> new["LD1"].p_load, system.generators[0].p_gen
+            (0.5, 0.5)
+
+            One change for every element that matches a condition:
+
+            >>> large = [load for load in system.loads if load.p_load > 0.4]
+            >>> new = system.update_many({load.id: {"status": 0} for load in large})
+        """
+        places = self._places(changes)
+        bus_ids = {bus.id for bus in self.buses}
+        known_ids = {
+            "bus_id": bus_ids,
+            "from_bus_id": bus_ids,
+            "to_bus_id": bus_ids,
+            "generator_id": {gen.id for gen in self.generators},
+        }
+
+        errors: list[str] = []
+        new: dict[str, Element] = {}
+        for id_, found in places.items():
+            if len(found) != 1:
+                errors.append(_not_one(id_, found))
+            else:
+                name, position = found[0]
+                old = getattr(self, name)[position]
+                new[id_] = _changed(old, changes[id_], known_ids, errors)
+        if errors:
+            raise UpdateError(errors)
+
+        self._exchange({places[id_][0]: element for id_, element in new.items()})
+        return new
+
+    def add_tags(self, element_id: str, /, *tags: str) -> Element:
+        """Add tags to one element, keeping the ones it has.
+
+        ``update(id, tags=[...])`` replaces every tag, so a tag left out of the
+        list is lost. A tag the element already has is not added twice.
+
+        Args:
+            element_id: Id of the element.
+            *tags: Tags to add, by the ``"key:value"`` convention.
+
+        Returns:
+            The new element.
+
+        Raises:
+            UpdateError: If no element or more than one has this id, or if a
+                tag is not a string.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus
+            >>> system = System(buses=[Bus("B1", bus_type=3, tags=["area:west"])])
+            >>> system.add_tags("B1", "kv:66").tags
+            ('area:west', 'kv:66')
+        """
+        old = self._only(element_id)
+        wrong = [tag for tag in tags if not isinstance(tag, str)]
+        if wrong:
+            raise UpdateError(
+                [f"{type(old).__name__} {old.id}: tag {tag!r} is not a string" for tag in wrong]
+            )
+        new = [tag for tag in dict.fromkeys(tags) if tag not in old.tags]
+        return self.update(element_id, tags=(*old.tags, *new))
+
+    def remove_tags(self, element_id: str, /, *tags: str) -> Element:
+        """Remove tags from one element, keeping the others.
+
+        Args:
+            element_id: Id of the element.
+            *tags: Tags to remove, exactly as they are written.
+
+        Returns:
+            The new element.
+
+        Raises:
+            UpdateError: If no element or more than one has this id, or if the
+                element does not have one of the tags. Nothing is changed then,
+                so a misspelt tag does not go unnoticed.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus
+            >>> system = System(buses=[Bus("B1", bus_type=3, tags=["area:west", "kv:66"])])
+            >>> system.remove_tags("B1", "area:west").tags
+            ('kv:66',)
+        """
+        old = self._only(element_id)
+        missing = [tag for tag in tags if tag not in old.tags]
+        if missing:
+            raise UpdateError(
+                [
+                    f"{type(old).__name__} {old.id} has no tag {tag!r}. Its tags: {list(old.tags)}"
+                    for tag in missing
+                ]
+            )
+        return self.update(element_id, tags=[tag for tag in old.tags if tag not in tags])
+
+    def change_id(self, old_id: str, new_id: str) -> Element:
+        """Change the id of one element, and every reference to it.
+
+        A bus is referred to by branches, generators, loads and shunts, a
+        generator by its costs, and buses and branches by the diagrams. All of
+        them are updated together, so nothing is left pointing at the old id.
+        Other elements keep their ids; :meth:`assign_ids` renumbers all.
+
+        References outside this system, such as those in a ``ScenarioSet`` or a
+        saved result, are not changed.
+
+        Args:
+            old_id: Id of the element to change.
+            new_id: Its new id.
+
+        Returns:
+            The element with its new id.
+
+        Raises:
+            UpdateError: If no element or more than one has ``old_id``, or if
+                ``new_id`` is in use or not a valid id. Nothing is changed then.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Load
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)], loads=[Load("LD1", bus_id="B1", p_load=0.3)]
+            ... )
+            >>> system.change_id("B1", "Sapporo").id
+            'Sapporo'
+            >>> system.loads[0].bus_id
+            'Sapporo'
+        """
+        old = self._only(old_id)
+        if new_id == old_id:
+            return old
+        if new_id in self.used_ids():
+            raise UpdateError([f"{type(old).__name__} {old_id}: id {new_id!r} is already in use"])
+        try:
+            new: Element = replace(old, id=new_id)
+        except ValueError as exc:
+            raise UpdateError([f"{type(old).__name__} {old_id}: {exc}"]) from exc
+        self._exchange({self._places([old_id])[old_id][0]: new})
+        self._change_references({old_id: new_id})
+        return new
+
+    def _only(self, element_id: str) -> Element:
+        """Return the one element with this id, or raise UpdateError."""
+        found = self._places([element_id])[element_id]
+        if len(found) != 1:
+            raise UpdateError([_not_one(element_id, found)])
+        name, position = found[0]
+        element: Element = getattr(self, name)[position]
+        return element
+
+    def _places(self, ids: Iterable[str]) -> dict[str, list[_Place]]:
+        """Find where the elements with these ids are, in one pass over the system."""
+        places: dict[str, list[_Place]] = {id_: [] for id_ in ids}
+        for name in _ELEMENT_FIELDS:
+            for position, element in enumerate(getattr(self, name)):
+                if element.id in places:
+                    places[element.id].append((name, position))
+        return places
+
+    def _exchange(self, new: Mapping[_Place, Element]) -> None:
+        """Put new elements in these places. The caller has checked them."""
+        for name in dict.fromkeys(name for name, _ in new):
+            old = getattr(self, name)
+            self._set_elements(name, (new.get((name, i), e) for i, e in enumerate(old)))
+
+    def _change_references(self, new_ids: Mapping[str, str]) -> None:
+        """Point every reference to an old id at the new one."""
+
+        def new(id_: str) -> str:
+            return new_ids.get(id_, id_)
+
+        for name in _ELEMENT_FIELDS[1:]:
+            self._set_elements(
+                name,
+                (
+                    replace(e, **{f: new(getattr(e, f)) for f in _reference_fields(e)})
+                    for e in getattr(self, name)
+                ),
+            )
+        for diagram in (self.diagram_schematic, self.diagram_geographic):
+            if diagram is None:
+                continue
+            diagram.bus_positions = {new(k): v for k, v in diagram.bus_positions.items()}
+            diagram.branch_routes = {new(k): v for k, v in diagram.branch_routes.items()}
+            for label in diagram.labels:
+                label.element_id = new(label.element_id)
 
     # =========================================================================
     # Validation
     # =========================================================================
 
     def validate(self) -> list[str]:
-        """Validate system consistency.
+        """Check for clear mistakes in the system data.
 
-        Checks structural integrity of the system data, including:
-        - Duplicate bus IDs
-        - Slack bus existence
-        - Branch bus references (from_bus, to_bus)
+        Checks structural integrity of the system data:
+        - Element id syntax ([A-Za-z0-9_]+; catches elements made around
+          __post_init__, e.g. by unpickling)
+        - Duplicate ids across ALL element types (system-wide uniqueness)
+        - Branch bus references (from_bus_id, to_bus_id)
         - Generator, load, and shunt bus references
+        - GeneratorCost generator references (generator_id)
+        - case_time format (ISO-8601, partial precision allowed, UTC offset
+          optional) and that the date exists
 
-        Returns a list of error messages. An empty list means the system
-        is valid and ready for power flow calculation.
+        These are mistakes in any system, whatever it is used for. What only
+        one kind of analysis needs is checked by the package that runs it: a
+        power flow needs a slack bus, for example, and a short-circuit study
+        does not.
+
+        Reading a file runs this once and issues a ``ValidationWarning`` for
+        what it finds, without refusing the file. Duplicate ids are the
+        exception: a file that has them is refused with a ``DuplicateIdError``,
+        because its references are ambiguous. Call this again after changing
+        the system. The analysis packages call it before they calculate and
+        treat the findings as errors.
 
         Returns:
             List of validation error messages. Empty list means valid.
@@ -527,59 +1041,23 @@ class System:
             ...         print(f"ERROR: {e}")
             ... else:
             ...     print("System is valid")
+            System is valid
+
+            >>> from psforge_grid.models import Bus, System
+            >>> twice = System(buses=[Bus("B1", bus_type=3), Bus("B1", bus_type=1)])
+            >>> twice.validate()
+            ["Duplicate id 'B1': used by Bus and Bus"]
         """
-        errors: list[str] = []
-        bus_ids = {b.bus_id for b in self.buses}
-
-        # Duplicate bus IDs
-        if len(bus_ids) != len(self.buses):
-            seen: set[int] = set()
-            for b in self.buses:
-                if b.bus_id in seen:
-                    errors.append(f"Duplicate bus_id: {b.bus_id}")
-                seen.add(b.bus_id)
-
-        # Slack bus existence
-        slack_buses = [b for b in self.buses if b.bus_type == 3]
-        if not slack_buses:
-            errors.append("No slack bus (bus_type=3) found")
-
-        # Branch bus references
-        for i, br in enumerate(self.branches):
-            if br.from_bus not in bus_ids:
-                errors.append(
-                    f"Branch[{i}] ({br.from_bus}-{br.to_bus}): from_bus {br.from_bus} not in system"
-                )
-            if br.to_bus not in bus_ids:
-                errors.append(
-                    f"Branch[{i}] ({br.from_bus}-{br.to_bus}): to_bus {br.to_bus} not in system"
-                )
-
-        # Generator bus references
-        for gen in self.generators:
-            if gen.bus_id not in bus_ids:
-                errors.append(f"Generator '{gen.gen_id}' at bus {gen.bus_id}: bus not in system")
-
-        # Load bus references
-        for load in self.loads:
-            if load.bus_id not in bus_ids:
-                errors.append(f"Load '{load.load_id}' at bus {load.bus_id}: bus not in system")
-
-        # Shunt bus references
-        for shunt in self.shunts:
-            if shunt.bus_id not in bus_ids:
-                errors.append(f"Shunt '{shunt.shunt_id}' at bus {shunt.bus_id}: bus not in system")
-
-        return errors
+        return _system_checks.structural_errors(self)
 
     def validate_detailed(self, strict: bool = False) -> list[dict[str, str]]:
         """Run detailed validation checks on the system.
 
-        Performs comprehensive validation including structural integrity,
-        voltage magnitude ranges, PV bus generator presence, and branch
-        impedance sign checks. In strict mode, additional checks such as
-        isolated bus detection are enabled, and some warnings are elevated
-        to errors.
+        Performs comprehensive validation including everything validate()
+        checks (as errors), slack bus existence (a warning), voltage magnitude ranges, PV
+        bus generator presence, and branch impedance sign checks. In strict
+        mode, additional checks such as isolated bus detection are enabled,
+        and some warnings are elevated to errors.
 
         This method extends validate() with power-system-specific heuristic
         checks useful for data quality assurance and pre-analysis screening.
@@ -602,109 +1080,9 @@ class System:
             >>> warnings = [i for i in issues if i["level"] == "warning"]
             >>> if not errors:
             ...     print("System is ready for analysis")
+            System is ready for analysis
         """
-        issues: list[dict[str, str]] = []
-
-        # Check for slack bus
-        slack_buses = self.get_slack_buses()
-        if not slack_buses:
-            issues.append({"level": "error", "message": "No slack (swing) bus found in system"})
-        elif len(slack_buses) > 1:
-            issues.append(
-                {
-                    "level": "warning",
-                    "message": f"Multiple slack buses found: {[b.bus_id for b in slack_buses]}",
-                }
-            )
-
-        # Check voltage magnitudes
-        for bus in self.buses:
-            if bus.v_magnitude < 0.8:
-                issues.append(
-                    {
-                        "level": "error" if strict else "warning",
-                        "message": f"Bus {bus.bus_id}: Very low voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-            elif bus.v_magnitude < 0.9:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": f"Bus {bus.bus_id}: Low voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-            elif bus.v_magnitude > 1.1:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": f"Bus {bus.bus_id}: High voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-            elif bus.v_magnitude > 1.2:
-                issues.append(
-                    {
-                        "level": "error" if strict else "warning",
-                        "message": f"Bus {bus.bus_id}: Very high voltage {bus.v_magnitude:.3f} pu",
-                    }
-                )
-
-        # Check PV buses have generators
-        pv_buses = self.get_pv_buses()
-        for bus in pv_buses:
-            gens = self.get_bus_generators(bus.bus_id)
-            if not gens:
-                issues.append(
-                    {
-                        "level": "error",
-                        "message": f"PV bus {bus.bus_id} has no generator",
-                    }
-                )
-
-        # Check for negative impedance (typically an error)
-        for branch in self.branches:
-            if branch.x_pu < 0:
-                issues.append(
-                    {
-                        "level": "error",
-                        "message": f"Branch {branch.from_bus}-{branch.to_bus}: Negative reactance X={branch.x_pu:.4f}",
-                    }
-                )
-            if branch.r_pu < 0:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": f"Branch {branch.from_bus}-{branch.to_bus}: Negative resistance R={branch.r_pu:.4f}",
-                    }
-                )
-
-        # Strict mode additional checks
-        if strict:
-            # Check all buses are referenced
-            bus_ids = set(self.get_bus_ids())
-            referenced_buses: set[int] = set()
-
-            for branch in self.branches:
-                referenced_buses.add(branch.from_bus)
-                referenced_buses.add(branch.to_bus)
-            for gen in self.generators:
-                referenced_buses.add(gen.bus_id)
-            for load in self.loads:
-                referenced_buses.add(load.bus_id)
-
-            isolated = bus_ids - referenced_buses
-            for bus_id in isolated:
-                found_bus = self.get_bus(bus_id)
-                if found_bus and not found_bus.is_isolated:
-                    issues.append(
-                        {
-                            "level": "warning",
-                            "message": f"Bus {bus_id}: Not referenced by any branch, generator, or load",
-                        }
-                    )
-
-        issues.extend(self.check_data_completeness())
-
-        return issues
+        return _system_checks.detailed_issues(self, strict)
 
     def check_data_completeness(self) -> list[dict[str, str]]:
         """Report inputs that downstream analyses need but this system lacks.
@@ -723,7 +1101,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Branch
-            >>> system = System(branches=[Branch(1, 2, r_pu=0.01, x_pu=0.1)])
+            >>> system = System(branches=[Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1)])
             >>> for issue in system.check_data_completeness():
             ...     print(issue["message"])
             Branch ratings: rate_a missing on 1/1 branches. Thermal loading cannot be assessed; loading status will be NOT_CLASSIFIED. Use assign_default_ratings() to apply documented defaults.
@@ -732,40 +1110,7 @@ class System:
             - assign_default_ratings(): opt-in defaults for missing ratings
             - assign_default_reactances(): opt-in defaults for missing reactances
         """
-        issues: list[dict[str, str]] = []
-
-        if self.branches:
-            missing = sum(1 for b in self.branches if b.rate_a is None)
-            if missing:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": (
-                            f"Branch ratings: rate_a missing on {missing}/{len(self.branches)} "
-                            "branches. Thermal loading cannot be assessed; loading status will "
-                            "be NOT_CLASSIFIED. Use assign_default_ratings() to apply "
-                            "documented defaults."
-                        ),
-                    }
-                )
-
-        in_service = [g for g in self.generators if g.is_in_service]
-        if in_service:
-            missing = sum(1 for g in in_service if g.get_fault_reactance() is None)
-            if missing:
-                issues.append(
-                    {
-                        "level": "warning",
-                        "message": (
-                            f"Machine reactances: sub-transient reactance missing on "
-                            f"{missing}/{len(in_service)} in-service generators. A fault study "
-                            "treats these machines as absent, which UNDERSTATES fault current. "
-                            "Use assign_default_reactances() to apply documented defaults."
-                        ),
-                    }
-                )
-
-        return issues
+        return _system_checks.completeness_issues(self)
 
     # =========================================================================
     # Opt-in defaults for missing data
@@ -814,8 +1159,11 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Bus, Branch
             >>> system = System(
-            ...     buses=[Bus(1, bus_type=3, base_kv=345.0), Bus(2, bus_type=1, base_kv=345.0)],
-            ...     branches=[Branch(1, 2, r_pu=0.01, x_pu=0.1)],
+            ...     buses=[
+            ...         Bus("B1", bus_type=3, base_kv=345.0),
+            ...         Bus("B2", bus_type=1, base_kv=345.0),
+            ...     ],
+            ...     branches=[Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1)],
             ... )
             >>> system.assign_default_ratings()
             1
@@ -835,13 +1183,13 @@ class System:
             }
         )
         floors = sorted(table.keys(), reverse=True)
-        kv = {bus.bus_id: bus.base_kv for bus in self.buses}
+        kv = {bus.id: bus.base_kv for bus in self.buses}
 
         targets = [b for b in self.branches if overwrite or b.rate_a is None]
         invalid = {
             bus_id
             for b in targets
-            for bus_id in (b.from_bus, b.to_bus)
+            for bus_id in (b.from_bus_id, b.to_bus_id)
             if kv.get(bus_id, 1.0) <= 0.0
         }
         if invalid:
@@ -851,19 +1199,18 @@ class System:
                 f"buses first."
             )
 
-        assigned = 0
         unverified = 0
+        rated: dict[int, Branch] = {}  # keyed by identity: ids may be duplicated
         for branch in targets:
-            v = max(kv[branch.from_bus], kv[branch.to_bus])
+            v = max(kv[branch.from_bus_id], kv[branch.to_bus_id])
             # 1.0 is the field's default, so it may mean 'nobody set this'.
             # Rate it anyway, but say so rather than let it pass as known.
-            if kv[branch.from_bus] == 1.0 or kv[branch.to_bus] == 1.0:
+            if kv[branch.from_bus_id] == 1.0 or kv[branch.to_bus_id] == 1.0:
                 unverified += 1
             rate = next(table[f] for f in floors if v >= f)
-            branch.rate_a = rate
-            branch.rate_b = rate * 1.1
-            branch.rate_c = rate * 1.2
-            assigned += 1
+            rated[id(branch)] = replace(branch, rate_a=rate, rate_b=rate * 1.1, rate_c=rate * 1.2)
+        self._set_elements("branches", (rated.get(id(b), b) for b in self.branches))
+        assigned = len(rated)
 
         if assigned:
             note = (
@@ -899,7 +1246,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Generator
-            >>> system = System(generators=[Generator(bus_id=1, p_gen=1.0)])
+            >>> system = System(generators=[Generator("G1", bus_id="B1", p_gen=1.0)])
             >>> system.assign_default_reactances()
             1
             >>> system.generators[0].xdpp_pu
@@ -911,11 +1258,15 @@ class System:
                 "reactance makes the machine an infinite source."
             )
 
-        assigned = 0
-        for gen in self.generators:
-            if overwrite or gen.xdpp_pu is None:
-                gen.xdpp_pu = xdpp_pu
-                assigned += 1
+        targets = [overwrite or gen.xdpp_pu is None for gen in self.generators]
+        assigned = sum(targets)
+        self._set_elements(
+            "generators",
+            (
+                replace(gen, xdpp_pu=xdpp_pu) if target else gen
+                for gen, target in zip(self.generators, targets, strict=True)
+            ),
+        )
 
         if assigned:
             self._record_assumption(
@@ -946,7 +1297,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Generator
-            >>> system = System(generators=[Generator(bus_id=1, p_gen=1.0)])
+            >>> system = System(generators=[Generator("G1", bus_id="B1", p_gen=1.0)])
             >>> system.assumptions
             []
             >>> _ = system.assign_default_reactances()
@@ -965,7 +1316,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=1)])
+            >>> system = System(buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1)])
             >>> system.num_buses
             2
         """
@@ -977,7 +1328,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Branch
-            >>> system = System(branches=[Branch(1, 2, r_pu=0.01, x_pu=0.1)])
+            >>> system = System(branches=[Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1)])
             >>> system.num_branches
             1
         """
@@ -989,7 +1340,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Generator
-            >>> system = System(generators=[Generator(bus_id=1, p_gen=1.0)])
+            >>> system = System(generators=[Generator("G1", bus_id="B1", p_gen=1.0)])
             >>> system.num_generators
             1
         """
@@ -1001,7 +1352,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Load
-            >>> system = System(loads=[Load(bus_id=2, p_load=0.8, q_load=0.2)])
+            >>> system = System(loads=[Load("LD1", bus_id="B2", p_load=0.8, q_load=0.2)])
             >>> system.num_loads
             1
         """
@@ -1013,7 +1364,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Shunt
-            >>> system = System(shunts=[Shunt(bus_id=3, b_pu=0.19)])
+            >>> system = System(shunts=[Shunt("SH1", bus_id="B3", b_pu=0.19)])
             >>> system.num_shunts
             1
         """
@@ -1025,7 +1376,7 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, GeneratorCost
-            >>> system = System(generator_costs=[GeneratorCost(gen_index=0, model=2)])
+            >>> system = System(generator_costs=[GeneratorCost("GC1", generator_id="G1", model=2)])
             >>> system.num_generator_costs
             1
         """
@@ -1035,74 +1386,259 @@ class System:
     # Bus lookup methods
     # =========================================================================
 
-    def get_bus(self, bus_id: int) -> Bus | None:
-        """Get a bus by its ID.
+    def get_bus(self, bus_id: str) -> Bus | None:
+        """Get a bus by its id.
 
         Args:
-            bus_id: Bus ID to search for
+            bus_id: ``Bus.id`` to search for
 
         Returns:
             Bus object if found, None otherwise
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=1, base_kv=230.0)])
-            >>> system.get_bus(2).base_kv
+            >>> system = System(buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1, base_kv=230.0)])
+            >>> system.get_bus("B2").base_kv
             230.0
-            >>> system.get_bus(99) is None  # missing bus returns None
+            >>> system.get_bus("B99") is None  # missing bus returns None
             True
         """
         for bus in self.buses:
-            if bus.bus_id == bus_id:
+            if bus.id == bus_id:
                 return bus
         return None
 
-    def get_bus_index(self, bus_id: int) -> int:
+    def get_bus_index(self, bus_id: str) -> int:
         """Get the index of a bus in the buses list.
 
         Args:
-            bus_id: Bus ID to search for
+            bus_id: ``Bus.id`` to search for
 
         Returns:
             Index in buses list (0-based)
 
         Raises:
-            ValueError: If bus_id is not found
+            ValueError: If the bus id is not found
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=1)])
-            >>> system.get_bus_index(2)  # bus ID 2 is at list index 1
+            >>> system = System(buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=1)])
+            >>> system.get_bus_index("B2")  # bus "B2" is at list index 1
             1
         """
         for i, bus in enumerate(self.buses):
-            if bus.bus_id == bus_id:
+            if bus.id == bus_id:
                 return i
-        raise ValueError(f"Bus {bus_id} not found in system")
+        raise ValueError(f"Bus {bus_id!r} not found in system")
 
-    def get_bus_ids(self) -> list[int]:
-        """Get all bus IDs in the system.
+    def get_bus_ids(self) -> list[str]:
+        """Get all bus ids in the system.
 
         Returns:
-            List of bus IDs
+            List of bus ids
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(4, bus_type=1)])
+            >>> system = System(buses=[Bus("B1", bus_type=3), Bus("B4", bus_type=1)])
             >>> system.get_bus_ids()
-            [1, 4]
+            ['B1', 'B4']
         """
-        return [bus.bus_id for bus in self.buses]
+        return [bus.id for bus in self.buses]
+
+    def elements(self) -> Iterator[Element]:
+        """Iterate over every element of every type.
+
+        Order: buses, branches, generators, loads, shunts, generator costs.
+
+        Example:
+            >>> [element.id for element in system.elements()]
+            ['B1', 'B2', 'BR1', 'G1', 'LD1']
+        """
+        yield from self.buses
+        yield from self.branches
+        yield from self.generators
+        yield from self.loads
+        yield from self.shunts
+        yield from self.generator_costs
+
+    def used_ids(self) -> set[str]:
+        """Get every element id used in this system, all element types combined.
+
+        The unified identity contract makes ids unique across the whole
+        system; this is the set the uniqueness checks and id generators
+        test against.
+
+        Returns:
+            Set of all element ids (buses, branches, generators, loads,
+            shunts, generator costs). The System's own ``id`` is a case
+            identifier, not an element id, and is not included.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Generator
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)],
+            ...     generators=[Generator("G1", bus_id="B1", p_gen=1.0)],
+            ... )
+            >>> sorted(system.used_ids())
+            ['B1', 'G1']
+        """
+        return {element.id for element in self.elements()}
+
+    def get_element(self, element_id: str) -> Element | None:
+        """Get any element by its id, searching across all element types.
+
+        Because ids are unique system-wide, an id alone identifies the
+        element without knowing its type.
+
+        Args:
+            element_id: Element id to search for
+
+        Returns:
+            The matching element, or None if no element has this id.
+
+        Example:
+            >>> from psforge_grid.models import System, Bus, Generator
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3)],
+            ...     generators=[Generator("G1", bus_id="B1", p_gen=1.0)],
+            ... )
+            >>> system.get_element("G1").p_gen
+            1.0
+            >>> system.get_element("X99") is None
+            True
+        """
+        return next((e for e in self.elements() if e.id == element_id), None)
+
+    @overload
+    def find_by_tags(self, *tags: str, kind: None = None) -> list[Element]: ...
+
+    @overload
+    def find_by_tags(self, *tags: str, kind: type[_E]) -> list[_E]: ...
+
+    def find_by_tags(self, *tags: str, kind: type[Any] | None = None) -> list[Any]:
+        """Find the elements that have all of the given tags.
+
+        A tag counts if the element itself has it, or a bus the element is
+        connected to. So with ``"area:..."`` tags on the buses only, this finds
+        the loads, generators, shunts and branches of an area as well. A
+        generator cost has the tags of its generator and of that generator's bus.
+
+        Args:
+            *tags: Tags to look for, compared as whole strings:
+                ``"area:kansai"`` does not find ``"area:kansai2"``.
+            kind: Element class to return, such as ``Load``. All types if None.
+
+        Returns:
+            The elements found, in the order of :meth:`elements`. An empty list
+            if there are none. Elements that are out of service are included.
+
+        Raises:
+            ValueError: If no tag is given.
+            TypeError: If a tag is not a string, or ``kind`` is not an element
+                class.
+
+        Note:
+            A branch is connected to two buses, and either one is enough. A tie
+            line between two areas is therefore found for both of them, and
+            adding up a branch quantity area by area counts it twice. Giving
+            both area tags finds only the tie lines between those two areas.
+
+        Example:
+            >>> from psforge_grid.models import System, Branch, Bus, Load
+            >>> system = System(
+            ...     buses=[
+            ...         Bus("B1", bus_type=3, tags=["area:kansai"]),
+            ...         Bus("B2", bus_type=1, tags=["area:kyushu"]),
+            ...         Bus("B3", bus_type=1, tags=["area:kyushu"]),
+            ...     ],
+            ...     branches=[
+            ...         Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1),
+            ...         Branch("BR2", "B2", "B3", r_pu=0.01, x_pu=0.1),
+            ...     ],
+            ...     loads=[Load("LD1", bus_id="B1", p_load=0.8)],
+            ... )
+            >>> [load.id for load in system.find_by_tags("area:kansai", kind=Load)]
+            ['LD1']
+            >>> [e.id for e in system.find_by_tags("area:kansai", "area:kyushu")]  # tie lines
+            ['BR1']
+        """
+        if not tags:
+            raise ValueError("find_by_tags() needs at least one tag")
+        for tag in tags:
+            if not isinstance(tag, str):
+                raise TypeError(f"Tag {tag!r} is not a string")
+        kinds = (Bus, Branch, Generator, Load, Shunt, GeneratorCost)
+        if kind is not None and kind not in kinds:
+            names = ", ".join(k.__name__ for k in kinds)
+            raise TypeError(f"kind {kind!r} is not an element class. Use one of: {names}")
+
+        wanted = set(tags)
+        found: list[Element] = []
+        # elements() yields buses first and generators before their costs, so
+        # what an element refers to is already here when the element comes up.
+        known: dict[str, set[str]] = {}
+        for element in self.elements():
+            has = set(element.tags).union(*(known.get(id_, ()) for id_ in _references(element)))
+            known.setdefault(element.id, has)
+            if wanted <= has and (kind is None or isinstance(element, kind)):
+                found.append(element)
+        return found
+
+    def assign_ids(self) -> dict[str, str]:
+        """Regenerate every element id using the standard deterministic rules.
+
+        Rewrites all element ids with the same rules the parsers use —
+        ``B{number}`` for buses (list position when ``number`` is None) and
+        type prefix + 1-based list position for everything else (``BR1``,
+        ``G1``, ``LD1``, ``SH1``, ``GC1``) — and updates every reference
+        (``from_bus_id``/``to_bus_id``/``bus_id``/``generator_id`` and
+        diagram keys) consistently. Opt-in, like assign_default_ratings():
+        renaming identifiers is a decision, not a side effect.
+
+        Returns:
+            Mapping from old id to new id for every renamed element
+            (identity mappings are omitted).
+
+        Example:
+            >>> from psforge_grid.models import System, Bus
+            >>> system = System(buses=[Bus("node_a", bus_type=3, number=1)])
+            >>> system.assign_ids()
+            {'node_a': 'B1'}
+            >>> system.buses[0].id
+            'B1'
+        """
+        from psforge_grid.models.identity import make_unique
+
+        mapping: dict[str, str] = {}
+        used: set[str] = set()
+
+        def rename(old: str, candidate: str) -> str:
+            new = make_unique(candidate, used)
+            used.add(new)
+            if new != old:
+                mapping[old] = new
+            return new
+
+        prefixes = ("B", "BR", "G", "LD", "SH", "GC")
+        for name, prefix in zip(_ELEMENT_FIELDS, prefixes, strict=True):
+            renamed = []
+            for i, element in enumerate(getattr(self, name), start=1):
+                number = getattr(element, "number", None)  # buses only
+                key = i if number is None else number
+                renamed.append(replace(element, id=rename(element.id, f"{prefix}{key}")))
+            self._set_elements(name, renamed)
+        self._change_references(mapping)
+        return mapping
 
     # =========================================================================
     # Component lookup by bus
     # =========================================================================
 
-    def get_bus_generators(self, bus_id: int, in_service_only: bool = True) -> list[Generator]:
+    def get_bus_generators(self, bus_id: str, in_service_only: bool = True) -> list[Generator]:
         """Get all generators connected to a specific bus.
 
         Args:
-            bus_id: Bus ID to search for
+            bus_id: ``Bus.id`` to search for
             in_service_only: If True, return only in-service generators
 
         Returns:
@@ -1111,12 +1647,12 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Generator
             >>> system = System(generators=[
-            ...     Generator(bus_id=1, p_gen=1.0),
-            ...     Generator(bus_id=1, p_gen=0.5, status=0),  # out of service
+            ...     Generator("G1", bus_id="B1", p_gen=1.0),
+            ...     Generator("G2", bus_id="B1", p_gen=0.5, status=0),  # out of service
             ... ])
-            >>> len(system.get_bus_generators(1))
+            >>> len(system.get_bus_generators("B1"))
             1
-            >>> len(system.get_bus_generators(1, in_service_only=False))
+            >>> len(system.get_bus_generators("B1", in_service_only=False))
             2
         """
         gens = [g for g in self.generators if g.bus_id == bus_id]
@@ -1124,11 +1660,11 @@ class System:
             gens = [g for g in gens if g.is_in_service]
         return gens
 
-    def get_bus_loads(self, bus_id: int, in_service_only: bool = True) -> list[Load]:
+    def get_bus_loads(self, bus_id: str, in_service_only: bool = True) -> list[Load]:
         """Get all loads connected to a specific bus.
 
         Args:
-            bus_id: Bus ID to search for
+            bus_id: ``Bus.id`` to search for
             in_service_only: If True, return only in-service loads
 
         Returns:
@@ -1136,10 +1672,10 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Load
-            >>> system = System(loads=[Load(bus_id=2, p_load=0.8, q_load=0.2)])
-            >>> system.get_bus_loads(2)[0].p_load
+            >>> system = System(loads=[Load("LD1", bus_id="B2", p_load=0.8, q_load=0.2)])
+            >>> system.get_bus_loads("B2")[0].p_load
             0.8
-            >>> system.get_bus_loads(3)  # no loads at bus 3
+            >>> system.get_bus_loads("B3")  # no loads at bus B3
             []
         """
         loads = [load for load in self.loads if load.bus_id == bus_id]
@@ -1147,11 +1683,11 @@ class System:
             loads = [load for load in loads if load.is_in_service]
         return loads
 
-    def get_bus_shunts(self, bus_id: int, in_service_only: bool = True) -> list[Shunt]:
+    def get_bus_shunts(self, bus_id: str, in_service_only: bool = True) -> list[Shunt]:
         """Get all shunts connected to a specific bus.
 
         Args:
-            bus_id: Bus ID to search for
+            bus_id: ``Bus.id`` to search for
             in_service_only: If True, return only in-service shunts
 
         Returns:
@@ -1160,12 +1696,12 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Shunt
             >>> system = System(shunts=[
-            ...     Shunt(bus_id=3, b_pu=0.19),
-            ...     Shunt(bus_id=3, b_pu=-0.2, status=0),  # out of service
+            ...     Shunt("SH1", bus_id="B3", b_pu=0.19),
+            ...     Shunt("SH2", bus_id="B3", b_pu=-0.2, status=0),  # out of service
             ... ])
-            >>> len(system.get_bus_shunts(3))
+            >>> len(system.get_bus_shunts("B3"))
             1
-            >>> len(system.get_bus_shunts(3, in_service_only=False))
+            >>> len(system.get_bus_shunts("B3", in_service_only=False))
             2
         """
         shunts = [s for s in self.shunts if s.bus_id == bus_id]
@@ -1173,28 +1709,28 @@ class System:
             shunts = [s for s in shunts if s.status == 1]
         return shunts
 
-    def get_branches_at_bus(self, bus_id: int, in_service_only: bool = True) -> list[Branch]:
+    def get_branches_at_bus(self, bus_id: str, in_service_only: bool = True) -> list[Branch]:
         """Get all branches connected to a specific bus.
 
         Args:
-            bus_id: Bus ID to search for
+            bus_id: ``Bus.id`` to search for
             in_service_only: If True, return only in-service branches
 
         Returns:
-            List of Branch objects connected to the bus (either from_bus or to_bus)
+            List of Branch objects connected to the bus (either terminal)
 
         Example:
             >>> from psforge_grid.models import System, Branch
             >>> system = System(branches=[
-            ...     Branch(1, 2, r_pu=0.01, x_pu=0.1),
-            ...     Branch(2, 3, r_pu=0.02, x_pu=0.2),
+            ...     Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1),
+            ...     Branch("BR2", "B2", "B3", r_pu=0.02, x_pu=0.2),
             ... ])
-            >>> len(system.get_branches_at_bus(2))  # matches from_bus or to_bus
+            >>> len(system.get_branches_at_bus("B2"))  # matches either terminal
             2
-            >>> len(system.get_branches_at_bus(1))
+            >>> len(system.get_branches_at_bus("B1"))
             1
         """
-        branches = [b for b in self.branches if b.from_bus == bus_id or b.to_bus == bus_id]
+        branches = [b for b in self.branches if bus_id in (b.from_bus_id, b.to_bus_id)]
         if in_service_only:
             branches = [b for b in branches if b.is_in_service]
         return branches
@@ -1203,13 +1739,13 @@ class System:
     # Power injection calculations
     # =========================================================================
 
-    def get_bus_p_injection(self, bus_id: int) -> float:
+    def get_bus_p_injection(self, bus_id: str) -> float:
         """Calculate net active power injection at a bus [p.u.].
 
         P_injection = sum(P_gen) - sum(P_load)
 
         Args:
-            bus_id: Bus ID
+            bus_id: ``Bus.id``
 
         Returns:
             Net active power injection (generation - load) [p.u.]
@@ -1217,17 +1753,17 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Generator, Load
             >>> system = System(
-            ...     generators=[Generator(bus_id=1, p_gen=1.0)],
-            ...     loads=[Load(bus_id=1, p_load=0.25)],
+            ...     generators=[Generator("G1", bus_id="B1", p_gen=1.0)],
+            ...     loads=[Load("LD1", bus_id="B1", p_load=0.25)],
             ... )
-            >>> system.get_bus_p_injection(1)  # 1.0 generated - 0.25 consumed
+            >>> system.get_bus_p_injection("B1")  # 1.0 generated - 0.25 consumed
             0.75
         """
         p_gen = sum(g.p_gen for g in self.get_bus_generators(bus_id))
         p_load = sum(load.p_load for load in self.get_bus_loads(bus_id))
         return p_gen - p_load
 
-    def get_bus_q_injection(self, bus_id: int) -> float:
+    def get_bus_q_injection(self, bus_id: str) -> float:
         """Calculate net reactive power injection at a bus [p.u.].
 
         Q_injection = sum(Q_gen) - sum(Q_load)
@@ -1240,7 +1776,7 @@ class System:
             you need the shunt term.
 
         Args:
-            bus_id: Bus ID
+            bus_id: ``Bus.id``
 
         Returns:
             Net reactive power injection [p.u.], excluding shunts
@@ -1248,21 +1784,21 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Generator, Load
             >>> system = System(
-            ...     generators=[Generator(bus_id=1, p_gen=1.0, q_gen=0.5)],
-            ...     loads=[Load(bus_id=1, p_load=0.25, q_load=0.25)],
+            ...     generators=[Generator("G1", bus_id="B1", p_gen=1.0, q_gen=0.5)],
+            ...     loads=[Load("LD1", bus_id="B1", p_load=0.25, q_load=0.25)],
             ... )
-            >>> system.get_bus_q_injection(1)  # 0.5 generated - 0.25 consumed
+            >>> system.get_bus_q_injection("B1")  # 0.5 generated - 0.25 consumed
             0.25
         """
         q_gen = sum(g.q_gen for g in self.get_bus_generators(bus_id))
         q_load = sum(load.q_load for load in self.get_bus_loads(bus_id))
         return q_gen - q_load
 
-    def get_bus_shunt_admittance(self, bus_id: int) -> tuple[float, float]:
+    def get_bus_shunt_admittance(self, bus_id: str) -> tuple[float, float]:
         """Get total shunt admittance at a bus.
 
         Args:
-            bus_id: Bus ID
+            bus_id: ``Bus.id``
 
         Returns:
             Tuple of (G_total, B_total) [p.u.]
@@ -1270,10 +1806,10 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Shunt
             >>> system = System(shunts=[
-            ...     Shunt(bus_id=3, g_pu=0.5, b_pu=0.25),
-            ...     Shunt(bus_id=3, b_pu=0.25),
+            ...     Shunt("SH1", bus_id="B3", g_pu=0.5, b_pu=0.25),
+            ...     Shunt("SH2", bus_id="B3", b_pu=0.25),
             ... ])
-            >>> system.get_bus_shunt_admittance(3)  # summed over both shunts
+            >>> system.get_bus_shunt_admittance("B3")  # summed over both shunts
             (0.5, 0.5)
         """
         g_total = sum(s.g_pu for s in self.get_bus_shunts(bus_id))
@@ -1292,9 +1828,11 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=2), Bus(3, bus_type=1)])
-            >>> [bus.bus_id for bus in system.get_slack_buses()]
-            [1]
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=2), Bus("B3", bus_type=1)]
+            ... )
+            >>> [bus.id for bus in system.get_slack_buses()]
+            ['B1']
         """
         return [bus for bus in self.buses if bus.is_slack]
 
@@ -1306,9 +1844,11 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=2), Bus(3, bus_type=1)])
-            >>> [bus.bus_id for bus in system.get_pv_buses()]
-            [2]
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=2), Bus("B3", bus_type=1)]
+            ... )
+            >>> [bus.id for bus in system.get_pv_buses()]
+            ['B2']
         """
         return [bus for bus in self.buses if bus.is_pv]
 
@@ -1320,9 +1860,11 @@ class System:
 
         Example:
             >>> from psforge_grid.models import System, Bus
-            >>> system = System(buses=[Bus(1, bus_type=3), Bus(2, bus_type=2), Bus(3, bus_type=1)])
-            >>> [bus.bus_id for bus in system.get_pq_buses()]
-            [3]
+            >>> system = System(
+            ...     buses=[Bus("B1", bus_type=3), Bus("B2", bus_type=2), Bus("B3", bus_type=1)]
+            ... )
+            >>> [bus.id for bus in system.get_pq_buses()]
+            ['B3']
         """
         return [bus for bus in self.buses if bus.is_pq]
 
@@ -1335,8 +1877,8 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Branch
             >>> system = System(branches=[
-            ...     Branch(1, 2, r_pu=0.01, x_pu=0.1),
-            ...     Branch(2, 3, r_pu=0.02, x_pu=0.2, status=0),  # out of service
+            ...     Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1),
+            ...     Branch("BR2", "B2", "B3", r_pu=0.02, x_pu=0.2, status=0),  # out of service
             ... ])
             >>> len(system.get_in_service_branches())
             1
@@ -1355,8 +1897,8 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Generator
             >>> system = System(generators=[
-            ...     Generator(bus_id=1, p_gen=1.0, q_gen=0.25),
-            ...     Generator(bus_id=2, p_gen=0.5, q_gen=0.25, status=0),  # out of service
+            ...     Generator("G1", bus_id="B1", p_gen=1.0, q_gen=0.25),
+            ...     Generator("G2", bus_id="B2", p_gen=0.5, q_gen=0.25, status=0),  # out of service
             ... ])
             >>> system.total_generation()
             (1.0, 0.25)
@@ -1382,8 +1924,8 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Load
             >>> system = System(loads=[
-            ...     Load(bus_id=2, p_load=0.8, q_load=0.25),
-            ...     Load(bus_id=3, p_load=0.5, q_load=0.25, status=0),  # out of service
+            ...     Load("LD2", bus_id="B2", p_load=0.8, q_load=0.25),
+            ...     Load("LD3", bus_id="B3", p_load=0.5, q_load=0.25, status=0),  # out of service
             ... ])
             >>> system.total_load()
             (0.8, 0.25)
@@ -1408,38 +1950,14 @@ class System:
             Multi-line string describing the system for LLM context.
 
         Example:
-            >>> system = System.from_raw("ieee14.raw")
             >>> print(system.to_description())
-            Power System: IEEE 14-Bus Test System
+            Power System: Doctest
               Base MVA: 100.0
-              Components: 14 buses, 20 branches, 5 generators, 11 loads, 1 shunts
-              Total Generation: 2.72 pu P, 0.00 pu Q
-              Total Load: 2.59 pu P, 0.74 pu Q
+              Components: 2 buses, 1 branches, 1 generators, 1 loads, 0 shunts
+              Total Generation: 1.00 pu P, 0.00 pu Q
+              Total Load: 0.80 pu P, 0.20 pu Q
         """
-        name_str = self.name if self.name else "Unnamed System"
-        p_gen, q_gen = self.total_generation()
-        p_load, q_load = self.total_load()
-
-        lines = [
-            f"Power System: {name_str}",
-            f"  Base MVA: {self.base_mva:.1f}",
-            f"  Components: {self.num_buses} buses, {self.num_branches} branches, "
-            f"{self.num_generators} generators, {self.num_loads} loads, "
-            f"{self.num_shunts} shunts",
-            f"  Total Generation: {p_gen:.2f} pu P, {q_gen:.2f} pu Q",
-            f"  Total Load: {p_load:.2f} pu P, {q_load:.2f} pu Q",
-        ]
-
-        if self.generator_costs:
-            lines.append(f"  Generator Costs: {self.num_generator_costs} cost functions")
-
-        if self.description:
-            lines.append(f"  Note: {self.description}")
-
-        for note in self.assumptions:
-            lines.append(f"  ASSUMPTION: {note}")
-
-        return "\n".join(lines)
+        return _system_text.describe(self)
 
     def to_llm_context(
         self,
@@ -1464,82 +1982,13 @@ class System:
 
         Example:
             >>> context = system.to_llm_context(max_buses=10)
-            >>> response = llm.ask(f"Analyze this system: {context}")
+            >>> context.startswith("## Power System: Doctest")
+            True
+            >>> response = llm.ask(f"Analyze this system: {context}")  # doctest: +SKIP
         """
-        p_gen, q_gen = self.total_generation()
-        p_load, q_load = self.total_load()
-
-        if format == "markdown":
-            lines = [
-                f"## Power System: {self.name or 'Unnamed'}",
-                "",
-                "| Property | Value |",
-                "|----------|-------|",
-                f"| Base MVA | {self.base_mva:.1f} |",
-                f"| Buses | {self.num_buses} |",
-                f"| Branches | {self.num_branches} |",
-                f"| Generators | {self.num_generators} |",
-                f"| Loads | {self.num_loads} |",
-                f"| Total Gen (P) | {p_gen * self.base_mva:.1f} MW |",
-                f"| Total Load (P) | {p_load * self.base_mva:.1f} MW |",
-            ]
-        else:
-            lines = [
-                f"Power System: {self.name or 'Unnamed'}",
-                f"Base MVA: {self.base_mva:.1f}",
-                f"Buses: {self.num_buses}, Branches: {self.num_branches}",
-                f"Generators: {self.num_generators}, Loads: {self.num_loads}",
-                f"Total Gen: {p_gen * self.base_mva:.1f} MW, Load: {p_load * self.base_mva:.1f} MW",
-            ]
-
-        if self.description:
-            lines.append("")
-            lines.append(f"Description: {self.description}")
-
-        if include_components:
-            lines.append("")
-            lines.append("### Bus Types:")
-            slack = [b for b in self.buses if b.is_slack]
-            pv = [b for b in self.buses if b.is_pv]
-            pq = [b for b in self.buses if b.is_pq]
-            lines.append(f"- Slack: {len(slack)} ({', '.join(str(b.bus_id) for b in slack)})")
-            lines.append(f"- PV: {len(pv)}")
-            lines.append(f"- PQ: {len(pq)}")
-
-        # Anything reading this context to interpret results has to be told when
-        # the inputs were invented, otherwise it will report assumed numbers as
-        # measured ones.
-        if self.assumptions:
-            lines.append("")
-            lines.append("### Data Assumptions:")
-            lines.append("Some inputs were not in the source data and were assigned defaults.")
-            lines.append("Results that depend on them are only as good as these assumptions.")
-            for note in self.assumptions:
-                lines.append(f"- {note}")
-
-        missing = self.check_data_completeness()
-        if missing:
-            lines.append("")
-            lines.append("### Missing Data:")
-            for issue in missing:
-                lines.append(f"- {issue['message']}")
-
-        # Records the parser could not read. Without this the model below looks
-        # complete, and whatever reads it next analyses a grid that is missing
-        # pieces without knowing it.
-        if self.parse_report is not None and self.parse_report.skipped:
-            lines.append("")
-            lines.append("### Records Not Read:")
-            lines.append(
-                f"{self.parse_report.skipped_count} record(s) in the source file could not be "
-                "read and are absent from this model."
-            )
-            for record in self.parse_report.skipped[:10]:
-                lines.append(f"- {record.to_description()}")
-            if self.parse_report.skipped_count > 10:
-                lines.append(f"- ... and {self.parse_report.skipped_count - 10} more")
-
-        return "\n".join(lines)
+        return _system_text.llm_context(
+            self, include_components=include_components, markdown=format == "markdown"
+        )
 
     def get_all_descriptions(self) -> str:
         """Get descriptions of all components with custom notes.
@@ -1552,40 +2001,46 @@ class System:
         Example:
             >>> from psforge_grid.models import System, Bus
             >>> system = System(buses=[
-            ...     Bus(1, bus_type=3, name="Main", description="Utility interconnection"),
-            ...     Bus(2, bus_type=1),  # no description -> omitted
+            ...     Bus("B1", bus_type=3, name="Main", description="Utility interconnection"),
+            ...     Bus("B2", bus_type=1),  # no description -> omitted
             ... ])
             >>> print(system.get_all_descriptions())
-            Bus 1 (Main): Utility interconnection
+            Bus B1 (Main): Utility interconnection
         """
-        lines = []
+        return _system_text.described_elements(self)
 
-        if self.description:
-            lines.append(f"System: {self.description}")
 
-        for bus in self.buses:
-            if bus.description:
-                name = bus.name or f"Bus {bus.bus_id}"
-                lines.append(f"Bus {bus.bus_id} ({name}): {bus.description}")
+def _read(filepath: str | Path, *, strict: bool, format_type: str | None = None) -> System:
+    """Read a file through :class:`~psforge_grid.io.factories.ParserFactory`.
 
-        for branch in self.branches:
-            if branch.description:
-                name = branch.name or f"{branch.from_bus}-{branch.to_bus}"
-                lines.append(f"Branch {name}: {branch.description}")
+    Every ``System.from_*`` method comes through here, so a parser registered
+    under a format's name is used whichever method the caller picked.
 
-        for gen in self.generators:
-            if gen.description:
-                name = gen.name or f"Gen {gen.gen_id} at Bus {gen.bus_id}"
-                lines.append(f"Generator {name}: {gen.description}")
+    Args:
+        filepath: Path to the data file.
+        strict: Raise instead of skipping when any record cannot be read.
+        format_type: Format name, or ``None`` to go by the file extension.
 
-        for load in self.loads:
-            if load.description:
-                name = load.name or f"Load {load.load_id} at Bus {load.bus_id}"
-                lines.append(f"Load {name}: {load.description}")
+    Returns:
+        The parsed System.
 
-        for shunt in self.shunts:
-            if shunt.description:
-                name = shunt.name or f"Shunt {shunt.shunt_id} at Bus {shunt.bus_id}"
-                lines.append(f"Shunt {name}: {shunt.description}")
+    Raises:
+        ValueError: If ``strict`` is set and the parser does not support it.
+            Reading leniently instead would break the promise ``strict`` makes.
+    """
+    # Lazy import to avoid circular dependency
+    from psforge_grid.io.factories import ParserFactory
 
-        return "\n".join(lines) if lines else "No descriptions available."
+    if format_type is None:
+        parser = ParserFactory.from_path(filepath)
+    else:
+        parser = ParserFactory.create(format_type)
+
+    if not strict:
+        # Not passed on: a plugin parser may predate the argument.
+        return parser.parse(filepath)
+
+    parameters = inspect.signature(parser.parse).parameters.values()
+    if not any(p.name == "strict" or p.kind is p.VAR_KEYWORD for p in parameters):
+        raise ValueError(f"The parser for {parser.format_name} does not support strict=True")
+    return parser.parse(filepath, strict=True)

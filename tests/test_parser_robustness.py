@@ -18,6 +18,7 @@ from psforge_grid.io.errors import (
     FileFormatError,
     MalformedRecordError,
     ParseError,
+    ParseWarning,
     UnsupportedVersionError,
 )
 from psforge_grid.io.parse_report import ParseReport, SkippedRecord
@@ -126,7 +127,7 @@ class TestBlankDelimitedFiles:
 
     def test_values_survive_blank_delimiting(self, tmp_path: Path) -> None:
         system = System.from_raw(_write(tmp_path, "blank.raw", BLANK_DELIMITED_RAW))
-        slack = next(bus for bus in system.buses if bus.bus_id == 1)
+        slack = next(bus for bus in system.buses if bus.number == 1)
         assert slack.bus_type == 3
         assert slack.base_kv == pytest.approx(230.0)
         assert slack.v_magnitude == pytest.approx(1.06)
@@ -156,7 +157,8 @@ class TestTruncatedRecords:
         different element, created without a word. It must be skipped instead.
         """
         system = System.from_raw(self._ieee14_with_truncated_bus2(tmp_path))
-        assert not any(bus.bus_id == 2 for bus in system.buses)
+        assert not any(bus.number == 2 for bus in system.buses)
+        assert system.get_bus("B2") is None
         assert len(system.buses) == 13
 
     def test_truncated_bus_is_reported_with_line_and_reason(self, tmp_path: Path) -> None:
@@ -372,9 +374,41 @@ class TestThirdPartyRawIsReadable:
         assert len(system.branches) == 46
         assert len(system.shunts) == 2
 
+    def test_lines_with_blank_names_are_in_service(self) -> None:
+        """Every line here has STAT=1 and a blank NAME.
+
+        The blank used to pass for a v33 record, whose STAT column holds a
+        rating in v34: all 34 lines came back out of service, with a clean
+        report.
+        """
+        system = System.from_raw(self.THIRD_PARTY_V34)
+        assert [branch.status for branch in system.branches] == [1] * 46
+        # RATE1..RATE3 are 0, 0, 1 on every line; 0 means "no rating given"
+        lines = [branch for branch in system.branches if not branch.is_xfmr]
+        assert {(ln.rate_a, ln.rate_b, ln.rate_c) for ln in lines} == {(None, None, 1.0)}
+
+    @pytest.mark.parametrize("header_rev", [" 34,", "   ,"])
+    @pytest.mark.parametrize("name", ["", "L1", "101"])
+    def test_v34_status_is_read_whatever_the_name(
+        self, tmp_path: Path, header_rev: str, name: str
+    ) -> None:
+        """STAT comes from the v34 column for a blank, textual or numeric NAME."""
+        lines = self.THIRD_PARTY_V34.read_text().splitlines()
+        header = next(i for i, line in enumerate(lines) if line.startswith("0,"))
+        lines[header] = lines[header].replace(" 34,", header_rev, 1)
+        first = next(i for i, line in enumerate(lines) if "BEGIN BRANCH DATA" in line) + 2
+        for offset, stat in enumerate(("0", "1")):
+            parts = lines[first + offset].split(",")
+            parts[6], parts[23] = f"'{name}'", stat
+            # Owner fields are optional in v33 and v34; real files often carry them
+            parts += ["1", "1.0"]
+            lines[first + offset] = ",".join(parts)
+        system = System.from_raw(_write(tmp_path, "named.raw", "\n".join(lines) + "\n"))
+        assert [branch.status for branch in system.branches[:2]] == [0, 1]
+
     def test_bus_types(self) -> None:
         system = System.from_raw(self.THIRD_PARTY_V34)
-        assert [bus.bus_id for bus in system.get_slack_buses()] == [39]
+        assert [bus.number for bus in system.get_slack_buses()] == [39]
         assert len(system.get_pv_buses()) == 9
         assert len(system.get_pq_buses()) == 29
 
@@ -404,3 +438,82 @@ class TestThirdPartyRawIsReadable:
         p_gen = sum(gen.p_gen for gen in system.generators) * system.base_mva
         assert p_load == pytest.approx(6150.5, rel=1e-4)
         assert p_gen > p_load
+
+
+class TestUnsupportedRawContentWarns:
+    """Data that is read past must be named, because the result looks plausible."""
+
+    @staticmethod
+    def _ieee14() -> tuple[list[str], int]:
+        """Lines of ieee14.raw, and the index of its first transformer record."""
+        lines = (FIXTURES / "ieee14.raw").read_text().splitlines()
+        return lines, next(i for i, x in enumerate(lines) if "BEGIN TRANSFORMER" in x) + 1
+
+    @staticmethod
+    def _set(lines: list[str], index: int, field: int, value: str) -> None:
+        fields = lines[index].split(",")
+        fields[field] = value
+        lines[index] = ",".join(fields)
+
+    @staticmethod
+    def _read(tmp_path: Path, lines: list[str]) -> tuple[System, str]:
+        """Read ``lines``, expecting exactly one warning, and return its text."""
+        path = _write(tmp_path, "t.raw", "\n".join(lines) + "\n")
+        with pytest.warns(ParseWarning) as caught:
+            system = System.from_raw(path)
+        assert system.parse_report is not None
+        (message,) = system.parse_report.warnings
+        assert [str(w.message) for w in caught] == [f"t.raw: {message}"]
+        return system, message
+
+    @pytest.mark.parametrize(("field", "code"), [(4, "CW"), (5, "CZ")])
+    def test_unit_codes(self, tmp_path: Path, field: int, code: str) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, field, "2")
+        self._set(lines, first + 4, field, "2")
+        system, message = self._read(tmp_path, lines)
+        assert f"2 transformer(s), first at line {first + 1}, have {code} other than 1" in message
+        assert len(system.branches) == 20
+
+    def test_magnetizing_code_matters_only_with_magnetizing_data(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, 6, "2")
+        system = System.from_raw(_write(tmp_path, "zero.raw", "\n".join(lines) + "\n"))
+        assert system.parse_report is not None
+        assert system.parse_report.is_clean
+        self._set(lines, first, 7, "1000.0")
+        assert "CM other than 1" in self._read(tmp_path, lines)[1]
+
+    def test_three_winding_transformer(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, 2, "8")
+        lines.insert(first + 4, " 1.0,0.0,0.0")
+        system, message = self._read(tmp_path, lines)
+        assert "1 transformer(s)" in message
+        assert "third winding is absent" in message
+        assert len(system.branches) == 20
+
+    def test_switched_shunts_in_a_real_file(self) -> None:
+        with pytest.warns(ParseWarning, match="SWITCHED SHUNT DATA: not supported; 153 line"):
+            system = System.from_raw(FIXTURES / "ACTIVSg2000.raw")
+        assert len(system.shunts) == 4
+
+    def test_switching_devices_are_not_read_as_transformers(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        lines[first - 1 : first] = [
+            "0 / END OF BRANCH DATA, BEGIN SYSTEM SWITCHING DEVICE DATA",
+            " 1,2,'1',0.0001,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,2,''",
+            "0 / END OF SYSTEM SWITCHING DEVICE DATA, BEGIN TRANSFORMER DATA",
+        ]
+        system, message = self._read(tmp_path, lines)
+        assert message.startswith("SYSTEM SWITCHING DEVICE DATA: not supported; 1 line(s)")
+        assert system.parse_report is not None
+        assert system.parse_report.skipped == ()
+        assert len(system.branches) == 20
+
+    def test_warning_reaches_validation_and_llm_context(self, tmp_path: Path) -> None:
+        lines, first = self._ieee14()
+        self._set(lines, first, 5, "2")
+        system, message = self._read(tmp_path, lines)
+        assert {"level": "warning", "message": message} in system.validate_detailed()
+        assert f"### Source File Warnings:\n- {message}" in system.to_llm_context()
