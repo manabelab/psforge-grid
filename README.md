@@ -247,6 +247,31 @@ for name, unit in field_units(Generator).items():
 
 An element refuses a value that is impossible in its unit, such as NaN, text or a negative voltage. It cannot notice 100 MW given as `p_gen=100`, which is a possible per-unit value.
 
+### Results as Rows
+
+Results of a calculation belong to the package that makes them. psforge-grid has the rules by which they can be stored and joined to the system, whichever package they come from:
+
+- A result is a dict from table name to rows: `<analysis>_run` with one `RunRow` (case, time, settings, versions, convergence), and tables such as `<analysis>_bus`.
+- A row is a frozen dataclass of strings, finite numbers, booleans and `None`.
+- `bus_id`, `branch_id`, `generator_id`, `load_id` and `shunt_id` are ids of elements in the system.
+- A `float` field has a unit type such as `SystemPu`, and its name ends with the unit.
+
+```python
+from dataclasses import dataclass
+
+from psforge_grid import Bus, RunRow, System, validate_result_tables
+from psforge_grid.models.units import VoltagePu
+
+@dataclass(frozen=True)
+class MyBusRow:
+    bus_id: str
+    v_magnitude_pu: VoltagePu
+
+system = System(buses=[Bus("B1", bus_type=3)])
+run = RunRow(converged=True, package="my-solver", package_version="1.0", grid_version="0.12.0")
+validate_result_tables({"my_run": [run], "my_bus": [MyBusRow("B1", 1.02)]}, system)  # []
+```
+
 ## LLM Affinity Design
 
 > **"Pickaxe in the Gold Rush"** - psforge is designed for seamless LLM integration.

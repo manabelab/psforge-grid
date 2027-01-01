@@ -31,6 +31,7 @@ from psforge_grid.models import (
     Load,
     LoadingStatus,
     Modification,
+    RunRow,
     ScenarioDefinition,
     ScenarioSet,
     Severity,
@@ -40,6 +41,7 @@ from psforge_grid.models import (
     Unit,
     VoltageStatus,
     field_units,
+    validate_result_tables,
 )
 
 try:
@@ -74,6 +76,9 @@ __all__ = [
     # Units
     "Unit",
     "field_units",
+    # Rows of calculation results
+    "RunRow",
+    "validate_result_tables",
     # Enums
     "BusType",
     "ConvergenceStatus",
