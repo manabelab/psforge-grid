@@ -251,6 +251,37 @@ def _optional_int(fields: list[str], index: int, default: int) -> int:
         return default
 
 
+def _any_nonzero(fields: list[str], *indices: int) -> bool:
+    """Whether any of these optional fields holds a number other than 0."""
+    return any(_optional_number(fields, index, 0.0) != 0.0 for index in indices)
+
+
+class _IgnoredFields:
+    """Counts the records of a block that use a field the parser does not read.
+
+    A value left out of the model changes the result of a calculation while the
+    system still looks complete, so each kind is announced once per block.
+
+    Args:
+        section: Data block the records belong to.
+    """
+
+    def __init__(self, section: str) -> None:
+        self._section = section
+        self._lines: dict[str, list[int]] = {}
+
+    def note(self, line_no: int, message: str) -> None:
+        """Count one record. ``message`` completes "N record(s), first at line L, ..."."""
+        self._lines.setdefault(message, []).append(line_no)
+
+    def warn(self, builder: ParseReportBuilder) -> None:
+        """Put one warning per message into the report."""
+        for message, lines in self._lines.items():
+            builder.warn(
+                f"{self._section}: {len(lines)} record(s), first at line {lines[0]}, {message}"
+            )
+
+
 def _is_terminator(line: str) -> bool:
     """Whether a line ends a data section rather than holding a record."""
     stripped = line.strip()
@@ -776,9 +807,11 @@ def _parse_load_data(
         ids: Id pool of this parse run. Each load gets ``LD{n}``.
 
     Returns:
-        The loads that could be read.
+        The loads that could be read. Only the constant-power part is; the rest
+        of a record is announced in the report.
     """
     loads = []
+    ignored = _IgnoredFields("LOAD DATA")
     order = 0.0
 
     for line_no, line in lines:
@@ -808,7 +841,20 @@ def _parse_load_data(
                 )
             )
             builder.record_read()
+            if _any_nonzero(fields, 7, 8, 9, 10):
+                ignored.note(
+                    line_no,
+                    "have a constant-current or constant-admittance part (IP, IQ, YP, YQ). "
+                    "It is not read: p_load and q_load are the constant-power part only",
+                )
+            if _any_nonzero(fields, 14, 15):
+                ignored.note(
+                    line_no,
+                    "have distributed generation (DGENP, DGENQ). It is not read: p_load and "
+                    "q_load do not include it",
+                )
 
+    ignored.warn(builder)
     return loads
 
 
@@ -884,9 +930,13 @@ def _parse_generator_data(
         ids: Id pool of this parse run. Each generator gets ``G{n}``.
 
     Returns:
-        The generators that could be read.
+        The generators that could be read. Remote voltage control is not;
+        records that use it are announced in the report. The machine impedance
+        (ZR, ZX) is not either, but almost every file states one and a power
+        flow has no use for it, so it is only documented here.
     """
     generators = []
+    ignored = _IgnoredFields("GENERATOR DATA")
     order = 0.0
 
     for line_no, line in lines:
@@ -925,7 +975,14 @@ def _parse_generator_data(
                 )
             )
             builder.record_read()
+            if _optional_int(fields, 7, 0) not in (0, bus_num):
+                ignored.note(
+                    line_no,
+                    "control the voltage of another bus (IREG). This is not read: v_setpoint is "
+                    "VS as written, but it belongs to that bus, not to the generator's own",
+                )
 
+    ignored.warn(builder)
     return generators
 
 
@@ -955,9 +1012,11 @@ def _parse_branch_data(
         revision: REV from the header, or None if it states none.
 
     Returns:
-        The branches that could be read.
+        The branches that could be read. Shunts at the line ends (GI, BI, GJ,
+        BJ) are not; records that have them are announced in the report.
     """
     branches = []
+    ignored = _IgnoredFields("BRANCH DATA")
     order = 0.0
 
     for line_no, line in lines:
@@ -1008,7 +1067,15 @@ def _parse_branch_data(
                 )
             )
             builder.record_read()
+            # GI, BI, GJ, BJ come just before the status.
+            if _any_nonzero(fields, *range(status_index - 4, status_index)):
+                ignored.note(
+                    line_no,
+                    "have a shunt at a line end (GI, BI, GJ, BJ). It is not read and is absent "
+                    "from the model",
+                )
 
+    ignored.warn(builder)
     return branches
 
 

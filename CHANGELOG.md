@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A record with such a value is skipped when a file is read, and announced like any
   other skipped record. RAW and MATPOWER records with a `status` or cost model the
   element refuses are now skipped too; they used to stop the whole file.
+- **Reading a RAW file warns about more of what is left out.** These fields were
+  ignored without a word: the constant-current and constant-admittance part of a
+  load (`IP`, `IQ`, `YP`, `YQ`), distributed generation at a load (`DGENP`,
+  `DGENQ`), remote voltage control of a generator (`IREG`), and the shunts at line
+  ends (`GI`, `BI`, `GJ`, `BJ`). The values themselves are still not read.
 
 ## [0.11.0] - 2027-01-01
 
