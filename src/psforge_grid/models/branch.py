@@ -10,6 +10,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import (
+    AngleRad,
+    PowerMVA,
+    Ratio,
+    SystemPu,
+    VoltageKV,
+    VoltagePu,
+    validate_units,
+)
 
 
 @dataclass(frozen=True)
@@ -114,32 +123,32 @@ class Branch:
     id: str
     from_bus_id: str
     to_bus_id: str
-    r_pu: float
-    x_pu: float
-    b_pu: float = 0.0
-    tap_ratio: float = 1.0
-    shift_angle: float = 0.0
-    rate_a: float | None = None
-    rate_b: float | None = None
-    rate_c: float | None = None
-    angmin: float | None = None
-    angmax: float | None = None
+    r_pu: SystemPu
+    x_pu: SystemPu
+    b_pu: SystemPu = 0.0
+    tap_ratio: Ratio = 1.0
+    shift_angle: AngleRad = 0.0
+    rate_a: PowerMVA | None = None
+    rate_b: PowerMVA | None = None
+    rate_c: PowerMVA | None = None
+    angmin: AngleRad | None = None
+    angmax: AngleRad | None = None
     status: int = 1
     circuit_id: str | None = None
-    r0_pu: float | None = None
-    x0_pu: float | None = None
-    b0_pu: float | None = None
+    r0_pu: SystemPu | None = None
+    x0_pu: SystemPu | None = None
+    b0_pu: SystemPu | None = None
     winding_connection: str | None = None
-    nomv_from: float | None = None
-    nomv_to: float | None = None
-    sbase_mva: float | None = None
-    mag_g: float | None = None
-    mag_b: float | None = None
+    nomv_from: VoltageKV | None = None
+    nomv_to: VoltageKV | None = None
+    sbase_mva: PowerMVA | None = None
+    mag_g: SystemPu | None = None
+    mag_b: SystemPu | None = None
     is_xfmr: bool | None = None
     reg_control_mode: str | None = None
-    reg_target_voltage_pu: float | None = None
-    tap_max: float | None = None
-    tap_min: float | None = None
+    reg_target_voltage_pu: VoltagePu | None = None
+    tap_max: Ratio | None = None
+    tap_min: Ratio | None = None
     order: float | None = None
     name: str | None = None
     tags: Sequence[str] = ()
@@ -149,11 +158,13 @@ class Branch:
         """Validate branch data after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, if
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, if
                 status is not 0 or 1, or if tap_ratio is zero.
         """
         validate_id(self.id, "Branch")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(

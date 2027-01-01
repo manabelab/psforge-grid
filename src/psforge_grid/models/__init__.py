@@ -35,6 +35,7 @@ from psforge_grid.models.load import Load
 from psforge_grid.models.scenario import Modification, ScenarioDefinition, ScenarioSet
 from psforge_grid.models.shunt import Shunt
 from psforge_grid.models.system import System
+from psforge_grid.models.units import Unit, field_units
 
 __all__ = [
     # Data classes
@@ -53,6 +54,9 @@ __all__ = [
     "ScenarioSet",
     "Shunt",
     "System",
+    # Units
+    "Unit",
+    "field_units",
     # Enums
     "BusType",
     "ConvergenceStatus",

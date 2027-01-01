@@ -25,6 +25,8 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 #: Skipped source lines are stored truncated; a malformed record can be long.
@@ -135,6 +137,31 @@ class ParseReportBuilder:
             raw_line: The source line.
         """
         self._skipped.append(SkippedRecord(line_no, section, reason, raw_line))
+
+    @contextmanager
+    def skip_invalid(self, line_no: int, section: str, raw_line: str) -> Iterator[None]:
+        """Skip the record if the model rejects its values inside the ``with`` block.
+
+        The line can be readable and still hold a value no element accepts, such
+        as a negative voltage.
+
+        Args:
+            line_no: 1-based line number in the source file.
+            section: Data block the record belongs to.
+            raw_line: The source line.
+
+        Example:
+            >>> from psforge_grid.models import Bus
+            >>> builder = ParseReportBuilder(format="raw")
+            >>> with builder.skip_invalid(7, "BUS DATA", "2, ..."):
+            ...     bus = Bus("B2", bus_type=1, base_kv=-230.0)
+            >>> builder.build().skipped[0].reason
+            'Invalid base_kv: -230.0. Must be at least 0 [kV].'
+        """
+        try:
+            yield
+        except ValueError as exc:
+            self.skip(line_no, section, str(exc), raw_line)
 
     def warn(self, message: str) -> None:
         """Record a note that is not a failure.

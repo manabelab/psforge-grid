@@ -160,7 +160,7 @@ Human/LLM-friendly native format with explicit metadata, distinct from pglib-uc 
 
 - **Extension**: `.psfg.json`
 - **Metadata**: `"format": "psforge-grid"`, `"version": "2.0"` (1.x files are read and migrated on load)
-- **Field names**: snake_case with unit suffixes (`_pu`, `_mw`, `_kv`)
+- **Field names**: the same as in Python, e.g. `r_pu`, `p_gen`. Not every name has its unit; [`field_units()`](#units) lists them
 - **Compact output**: `None` fields omitted by default
 
 ```python
@@ -229,13 +229,30 @@ To find elements by tag, use `system.find_by_tags("area:kansai", "kv:500")`, or 
 
 psforge-grid checks only what is wrong in any system. What one kind of analysis needs belongs to the package that runs it: psforge-flow checks for a slack bus, and psforge-fault does not need one. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate.
 
+### Units
+
+Values are plain floats. `field_units()` tells what they mean, including the base of a per-unit value:
+
+```python
+from psforge_grid import Generator, field_units
+
+for name, unit in field_units(Generator).items():
+    print(name, unit.symbol, unit.base)
+# p_gen pu system MVA
+# ...
+# mbase MVA None
+# xd_pu pu machine MVA
+```
+
+An element refuses a value that is impossible in its unit, such as NaN, text or a negative voltage. It cannot notice 100 MW given as `p_gen=100`, which is a possible per-unit value.
+
 ## LLM Affinity Design
 
 > **"Pickaxe in the Gold Rush"** - psforge is designed for seamless LLM integration.
 
 | Feature | Description |
 |---------|-------------|
-| **Explicit Units** | Field names include units (`voltage_pu`, `power_mw`) |
+| **Explicit Units** | [`field_units()`](#units) gives the unit and base of the element fields |
 | **Semantic Status** | Enum-based status annotations (`VoltageStatus.LOW`) |
 | **Self-Documenting** | Rich docstrings explaining physical meaning |
 | **to_description()** | Human/LLM-readable output methods |

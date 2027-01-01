@@ -739,22 +739,23 @@ def _parse_bus_data(
         name = fields[1] if len(fields) > 1 and fields[1] != "" else None
         bus_id = ids.add_bus(number, line_no)
         order += 1.0
-        bus = Bus(
-            bus_id,
-            bus_type=bus_type,
-            base_kv=base_kv,
-            v_magnitude=v_magnitude,
-            v_angle=v_angle_deg * math.pi / 180.0,
-            area=_optional_int(fields, 4, 1),
-            zone=_optional_int(fields, 5, 1),
-            v_max=_optional_number(fields, 9, 1.1),
-            v_min=_optional_number(fields, 10, 0.9),
-            number=number,
-            order=order,
-            name=name,
-        )
-        buses.append(bus)
-        builder.record_read()
+        with builder.skip_invalid(line_no, "BUS DATA", line):
+            bus = Bus(
+                bus_id,
+                bus_type=bus_type,
+                base_kv=base_kv,
+                v_magnitude=v_magnitude,
+                v_angle=v_angle_deg * math.pi / 180.0,
+                area=_optional_int(fields, 4, 1),
+                zone=_optional_int(fields, 5, 1),
+                v_max=_optional_number(fields, 9, 1.1),
+                v_min=_optional_number(fields, 10, 0.9),
+                number=number,
+                order=order,
+                name=name,
+            )
+            buses.append(bus)
+            builder.record_read()
 
     return buses
 
@@ -794,18 +795,19 @@ def _parse_load_data(
             continue
 
         order += 1.0
-        loads.append(
-            Load(
-                ids.take(f"LD{int(order)}"),
-                bus_id=ids.bus_ref(bus_num),
-                p_load=p_load_mw / base_mva,
-                q_load=q_load_mvar / base_mva,
-                status=_optional_int(fields, 2, 1),
-                load_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
-                order=order,
+        with builder.skip_invalid(line_no, "LOAD DATA", line):
+            loads.append(
+                Load(
+                    ids.take(f"LD{int(order)}"),
+                    bus_id=ids.bus_ref(bus_num),
+                    p_load=p_load_mw / base_mva,
+                    q_load=q_load_mvar / base_mva,
+                    status=_optional_int(fields, 2, 1),
+                    load_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                    order=order,
+                )
             )
-        )
-        builder.record_read()
+            builder.record_read()
 
     return loads
 
@@ -845,18 +847,19 @@ def _parse_fixed_shunt_data(
             continue
 
         order += 1.0
-        shunts.append(
-            Shunt(
-                ids.take(f"SH{int(order)}"),
-                bus_id=ids.bus_ref(bus_num),
-                g_pu=g_mw / base_mva,
-                b_pu=b_mvar / base_mva,
-                status=_optional_int(fields, 2, 1),
-                shunt_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
-                order=order,
+        with builder.skip_invalid(line_no, "FIXED SHUNT DATA", line):
+            shunts.append(
+                Shunt(
+                    ids.take(f"SH{int(order)}"),
+                    bus_id=ids.bus_ref(bus_num),
+                    g_pu=g_mw / base_mva,
+                    b_pu=b_mvar / base_mva,
+                    status=_optional_int(fields, 2, 1),
+                    shunt_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                    order=order,
+                )
             )
-        )
-        builder.record_read()
+            builder.record_read()
 
     return shunts
 
@@ -905,22 +908,23 @@ def _parse_generator_data(
         mbase = _optional_number(fields, 8, base_mva)
 
         order += 1.0
-        generators.append(
-            Generator(
-                ids.take(f"G{int(order)}"),
-                bus_id=ids.bus_ref(bus_num),
-                p_gen=p_gen_mw / base_mva,
-                q_gen=q_gen_mvar / base_mva,
-                v_setpoint=v_setpoint,
-                q_max=q_max_mvar / base_mva if q_max_mvar is not None else None,
-                q_min=q_min_mvar / base_mva if q_min_mvar is not None else None,
-                mbase=mbase,
-                status=_optional_int(fields, 14, 1),
-                machine_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
-                order=order,
+        with builder.skip_invalid(line_no, "GENERATOR DATA", line):
+            generators.append(
+                Generator(
+                    ids.take(f"G{int(order)}"),
+                    bus_id=ids.bus_ref(bus_num),
+                    p_gen=p_gen_mw / base_mva,
+                    q_gen=q_gen_mvar / base_mva,
+                    v_setpoint=v_setpoint,
+                    q_max=q_max_mvar / base_mva if q_max_mvar is not None else None,
+                    q_min=q_min_mvar / base_mva if q_min_mvar is not None else None,
+                    mbase=mbase,
+                    status=_optional_int(fields, 14, 1),
+                    machine_id=fields[1] if len(fields) > 1 and fields[1] != "" else "1",
+                    order=order,
+                )
             )
-        )
-        builder.record_read()
+            builder.record_read()
 
     return generators
 
@@ -986,23 +990,24 @@ def _parse_branch_data(
             rates.append(rate if rate is not None and rate > 0 else None)
 
         order += 1.0
-        branches.append(
-            Branch(
-                ids.take(f"BR{int(order)}"),
-                from_bus_id=ids.bus_ref(from_num),
-                to_bus_id=ids.bus_ref(to_num),
-                r_pu=r_pu,
-                x_pu=x_pu,
-                b_pu=b_pu,
-                rate_a=rates[0],
-                rate_b=rates[1],
-                rate_c=rates[2],
-                status=_optional_int(fields, status_index, 1),
-                circuit_id=fields[2] if len(fields) > 2 and fields[2] != "" else "1",
-                order=order,
+        with builder.skip_invalid(line_no, "BRANCH DATA", line):
+            branches.append(
+                Branch(
+                    ids.take(f"BR{int(order)}"),
+                    from_bus_id=ids.bus_ref(from_num),
+                    to_bus_id=ids.bus_ref(to_num),
+                    r_pu=r_pu,
+                    x_pu=x_pu,
+                    b_pu=b_pu,
+                    rate_a=rates[0],
+                    rate_b=rates[1],
+                    rate_c=rates[2],
+                    status=_optional_int(fields, status_index, 1),
+                    circuit_id=fields[2] if len(fields) > 2 and fields[2] != "" else "1",
+                    order=order,
+                )
             )
-        )
-        builder.record_read()
+            builder.record_read()
 
     return branches
 

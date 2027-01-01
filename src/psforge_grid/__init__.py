@@ -37,7 +37,9 @@ from psforge_grid.models import (
     Shunt,
     System,
     SystemHealthStatus,
+    Unit,
     VoltageStatus,
+    field_units,
 )
 
 try:
@@ -69,6 +71,9 @@ __all__ = [
     "ScenarioDefinition",
     "ScenarioSet",
     "Shunt",
+    # Units
+    "Unit",
+    "field_units",
     # Enums
     "BusType",
     "ConvergenceStatus",

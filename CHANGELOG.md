@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `field_units(Generator)` — the unit of every numeric element field, and the base
+  of a per-unit value: `p_gen` is on the system MVA base, `xdpp_pu` on the machine
+  MVA base. Useful for the column comments of a database table. The values
+  themselves are still plain floats, and no field was renamed.
+
+### Changed
+
+- **An element refuses a value that is impossible in its unit**: NaN, text such as
+  `"0.5"`, and a negative voltage, MVA rating or time constant. They were stored
+  without a word. Zero, infinity and None are still accepted. A mix-up of units
+  (100 MW given as 100 p.u.) is a possible number and is not noticed.
+- A record with such a value is skipped when a file is read, and announced like any
+  other skipped record. RAW and MATPOWER records with a `status` or cost model the
+  element refuses are now skipped too; they used to stop the whole file.
+
 ## [0.11.0] - 2027-01-01
 
 ### Changed (BREAKING)
