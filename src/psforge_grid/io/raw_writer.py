@@ -101,12 +101,12 @@ class RawWriter(IWriter):
         lines.append("0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA")
 
         # Fixed shunt data
+        shunt_ids = _shunt_ids(system)
         for shunt in system.shunts:
             g_mw = shunt.g_pu * base_mva
             b_mvar = shunt.b_pu * base_mva
-            shunt_id = f"'{shunt.shunt_id or '1'}'"
             lines.append(
-                f" {num_map[shunt.bus_id]},{shunt_id},{shunt.status},{g_mw:.6f},{b_mvar:.6f}"
+                f" {num_map[shunt.bus_id]},'{shunt_ids[shunt.id]}',{shunt.status},{g_mw:.6f},{b_mvar:.6f}"
             )
         lines.append("0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA")
 
@@ -182,6 +182,28 @@ class RawWriter(IWriter):
 
         path = Path(filepath)
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _shunt_ids(system: System) -> dict[str, str]:
+    """Return the RAW identifier of every shunt, by ``Shunt.id``.
+
+    RAW tells the shunts of one bus apart by this identifier alone. A shunt
+    without a ``shunt_id`` gets the smallest number free at its bus, so that it
+    does not replace another one when the file is read.
+    """
+    used: dict[str, set[str]] = {}
+    for shunt in system.shunts:
+        if shunt.shunt_id:
+            used.setdefault(shunt.bus_id, set()).add(shunt.shunt_id)
+    result = {}
+    for shunt in system.shunts:
+        taken = used.setdefault(shunt.bus_id, set())
+        number = 1
+        while not shunt.shunt_id and str(number) in taken:
+            number += 1
+        result[shunt.id] = shunt.shunt_id or str(number)
+        taken.add(result[shunt.id])
+    return result
 
 
 def write_raw(system: System, filepath: str | Path) -> None:

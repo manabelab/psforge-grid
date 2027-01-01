@@ -403,6 +403,13 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     buses = _parse_bus_data(sections.get("BUS_DATA", []), builder, ids)
     loads = _parse_load_data(sections.get("LOAD_DATA", []), base_mva, builder, ids)
     shunts = _parse_fixed_shunt_data(sections.get("FIXED_SHUNT_DATA", []), base_mva, builder, ids)
+    shunts += _parse_switched_shunt_data(
+        sections.get("SWITCHED_SHUNT_DATA", []),
+        base_mva,
+        builder,
+        ids,
+        start_order=float(len(shunts)) + 1.0,
+    )
     generators = _parse_generator_data(sections.get("GENERATOR_DATA", []), base_mva, builder, ids)
     branches = _parse_branch_data(sections.get("BRANCH_DATA", []), builder, ids, revision)
     # Transformers (v34 format) are Branch elements too, so they continue the
@@ -443,8 +450,8 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
 #: once a terminator names it.
 _PROVISIONAL = "__AFTER_HEADER__"
 
-#: Data blocks in the order PSS/E writes them. Only the first six are turned
-#: into elements; the rest are listed so that a terminator naming one of them
+#: Data blocks in the order PSS/E writes them. Some of them are not turned into
+#: elements (:data:`_UNREAD_NETWORK_BLOCKS`); they are listed so that a terminator naming one of them
 #: moves the reader to the right place instead of losing everything after it.
 _BLOCK_LABELS: tuple[tuple[str, str], ...] = (
     ("SYSTEM-WIDE DATA", "SYSTEM_WIDE_DATA"),
@@ -484,7 +491,6 @@ _UNREAD_NETWORK_BLOCKS = (
     ("IMPEDANCE CORRECTION DATA", "IMPEDANCE_CORRECTION_DATA"),
     ("MULTI-TERMINAL DC DATA", "MULTI_TERMINAL_DC_DATA"),
     ("FACTS DEVICE DATA", "FACTS_DATA"),
-    ("SWITCHED SHUNT DATA", "SWITCHED_SHUNT_DATA"),
     ("GNE DEVICE DATA", "GNE_DATA"),
     ("INDUCTION MACHINE DATA", "INDUCTION_MACHINE_DATA"),
 )
@@ -907,6 +913,78 @@ def _parse_fixed_shunt_data(
             )
             builder.record_read()
 
+    return shunts
+
+
+def _parse_switched_shunt_data(
+    lines: list[tuple[int, str]],
+    base_mva: float,
+    builder: ParseReportBuilder,
+    ids: IdPool,
+    start_order: float = 1.0,
+) -> list[Shunt]:
+    """Parse the SWITCHED SHUNT DATA block.
+
+    Record layout (v33 and v34)::
+
+        I, MODSW, ADJM, STAT, VSWHI, VSWLO, SWREM, RMPCT, 'RMIDNT', BINIT,
+        N1, B1, N2, B2, ... N8, B8
+
+    Each one is read as a shunt fixed at ``BINIT``, the susceptance in the case
+    as it was saved. That reproduces the saved power flow. What is lost is the
+    reaction to a change: PSS/E would switch steps to hold the voltage, unless
+    ``MODSW`` is 0 (locked), and the fixed value does not.
+
+    Args:
+        lines: Numbered lines of the block.
+        base_mva: System base MVA, for the conversion to per-unit.
+        builder: Report being filled for this parse run.
+        ids: Id pool of this parse run. Ids continue the ``SH{n}`` of the fixed
+            shunts.
+        start_order: Order value for the first switched shunt.
+
+    Returns:
+        The shunts that could be read, tagged ``type:switched_shunt``.
+        ``shunt_id`` stays None, because the record has no such field.
+    """
+    shunts = []
+    ignored = _IgnoredFields("SWITCHED SHUNT DATA")
+    order = start_order - 1.0
+
+    for line_no, line in lines:
+        if not line or _is_terminator(line):
+            continue
+
+        try:
+            fields = _split_fields(line)
+            bus_num = _required_int(fields, 0, "I")
+            b_mvar = _required_float(fields, 9, "BINIT")
+        except _RecordError as exc:
+            builder.skip(line_no, "SWITCHED SHUNT DATA", str(exc), line)
+            continue
+
+        order += 1.0
+        with builder.skip_invalid(line_no, "SWITCHED SHUNT DATA", line):
+            shunts.append(
+                Shunt(
+                    ids.take(f"SH{int(order)}"),
+                    bus_id=ids.bus_ref(bus_num),
+                    b_pu=b_mvar / base_mva,
+                    status=_optional_int(fields, 3, 1),
+                    num_steps=sum(_optional_int(fields, i, 0) for i in range(10, 26, 2)) or None,
+                    order=order,
+                    tags=("type:switched_shunt",),
+                )
+            )
+            builder.record_read()
+            if _optional_int(fields, 1, 1) != 0:
+                ignored.note(
+                    line_no,
+                    "switch by themselves (MODSW other than 0). They were read as shunts fixed at "
+                    "BINIT; the switching is not modelled",
+                )
+
+    ignored.warn(builder)
     return shunts
 
 

@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load (`IP`, `IQ`, `YP`, `YQ`), distributed generation at a load (`DGENP`,
   `DGENQ`), remote voltage control of a generator (`IREG`), and the shunts at line
   ends (`GI`, `BI`, `GJ`, `BJ`). The values themselves are still not read.
+- **Switched shunts of a RAW file are read**, as shunts fixed at `BINIT`, the value
+  the case was saved with. They were left out, so bus voltages of a case that
+  depends on them were wrong. They carry the tag `type:switched_shunt`. Automatic
+  switching is not modelled, and a warning says so.
+- The RAW writer gives shunts without a `shunt_id` different identifiers at one bus.
+  All of them used to be written as `'1'`.
 
 ## [0.11.0] - 2027-01-01
 
