@@ -158,3 +158,116 @@ def test_what_cannot_be_converted_is_skipped_with_the_reason(
     assert system.branches == ()
     assert system.parse_report is not None
     assert reason in system.parse_report.skipped[0].reason
+
+
+def _three_winding(
+    *,
+    codes: str = "1,1,1",
+    mag: str = "0.0,0.0",
+    status: int = 1,
+    impedance: str = "0.002,0.20,100.0,0.003,0.12,100.0,0.005,0.30,100.0",
+    windings: tuple[str, str, str] = ("1.02,154.0", "1.0,66.0", "0.98,22.0"),
+) -> str:
+    lines = [
+        f" 1,2,3,'1 ',{codes},{mag},2,'T3W',{status}",
+        f" {impedance},1.01,-3.0",
+        *(f" {w},0.0,{rate},0,0" for w, rate in zip(windings, (300, 300, 90), strict=True)),
+    ]
+    return "\n".join(lines)
+
+
+class TestThreeWindings:
+    def test_star_equivalent(self, tmp_path: Path) -> None:
+        system = _read(tmp_path, _three_winding())
+        star = system.buses[-1]
+        assert [(b.from_bus_id, b.to_bus_id) for b in system.branches] == [
+            ("B1", "STAR1"),
+            ("B2", "STAR1"),
+            ("B3", "STAR1"),
+        ]
+        z1, z2, z3 = (branch.impedance_pu for branch in system.branches)
+        # Each pair in series is the impedance measured between those windings.
+        assert z1 + z2 == pytest.approx(0.002 + 0.20j)
+        assert z2 + z3 == pytest.approx(0.003 + 0.12j)
+        assert z3 + z1 == pytest.approx(0.005 + 0.30j)
+        assert [b.tap_ratio for b in system.branches] == [1.02, 1.0, 0.98]
+        assert [b.rate_a for b in system.branches] == [300.0, 300.0, 90.0]
+        assert all(b.is_transformer for b in system.branches)
+
+        assert (star.id, star.number, star.name) == ("STAR1", None, "T3W")
+        assert (star.bus_type, star.base_kv) == (1, 154.0)
+        assert star.v_magnitude == 1.01
+        assert star.v_angle == pytest.approx(math.radians(-3.0))
+        assert system.validate() == []
+        assert system.parse_report is not None
+        assert system.parse_report.is_clean
+
+    def test_the_star_point_can_be_told_from_a_real_bus(self, tmp_path: Path) -> None:
+        system = _read(tmp_path, _three_winding())
+        assert system.find_by_tags("type:star_point") == [system.buses[-1], *system.branches]
+
+    def test_numbering_continues_after_it(self, tmp_path: Path) -> None:
+        system = _read(tmp_path, _three_winding(), _two_winding(), _three_winding())
+        assert [b.id for b in system.branches] == [f"BR{n}" for n in range(1, 8)]
+        assert [b.order for b in system.branches] == [float(n) for n in range(1, 8)]
+        assert [(b.id, b.order) for b in system.buses[-2:]] == [("STAR1", 4.0), ("STAR2", 5.0)]
+
+    @pytest.mark.parametrize(
+        ("status", "in_service", "bus_type"),
+        [
+            (1, [1, 1, 1], 1),
+            (2, [1, 0, 1], 1),
+            (3, [1, 1, 0], 1),
+            (4, [0, 1, 1], 1),
+            (0, [0] * 3, 4),
+        ],
+    )
+    def test_one_winding_out_of_service(
+        self, tmp_path: Path, status: int, in_service: list[int], bus_type: int
+    ) -> None:
+        system = _read(tmp_path, _three_winding(status=status))
+        assert [b.status for b in system.branches] == in_service
+        assert system.buses[-1].bus_type == bus_type
+
+    def test_unit_codes_apply_to_every_winding(self, tmp_path: Path) -> None:
+        plain = _read(tmp_path, _three_winding(mag="0.0005,-0.004")).branches
+        # The same transformer in kV, and in p.u. on 50, 25 and 20 MVA.
+        other = _read(
+            tmp_path,
+            _three_winding(
+                codes="2,2,1",
+                mag="0.0005,-0.004",
+                impedance="0.001,0.10,50.0,0.00075,0.03,25.0,0.001,0.06,20.0",
+                windings=("157.08,154.0", "66.0,66.0", "21.56,22.0"),
+            ),
+        ).branches
+        for a, b in zip(plain, other, strict=True):
+            assert b.impedance_pu == pytest.approx(a.impedance_pu)
+            assert b.tap_ratio == pytest.approx(a.tap_ratio)
+            assert (b.mag_g, b.mag_b) == (a.mag_g, a.mag_b)
+        assert [b.mag_b for b in plain] == [-0.004, None, None]
+
+    def test_a_winding_without_impedance_is_announced(self, tmp_path: Path) -> None:
+        record = _three_winding(impedance="0.0,0.2,100.0,0.0,0.1,100.0,0.0,0.3,100.0")
+        with pytest.warns(ParseWarning, match="no impedance in the equivalent circuit"):
+            branches = _read(tmp_path, record).branches
+        assert branches[1].x_pu == pytest.approx(0.0, abs=1e-12)
+
+    def test_a_record_that_cannot_be_read_leaves_nothing_behind(self, tmp_path: Path) -> None:
+        with pytest.warns(ParseWarning, match="STAT=7 is not a known status"):
+            system = _read(tmp_path, _three_winding(status=7), _three_winding())
+        assert len(system.branches) == 3
+        assert [b.id for b in system.buses] == ["B1", "B2", "B3", "STAR2"]
+        assert system.validate() == []
+
+    @pytest.mark.parametrize("name", ["out.raw", "out.m", "out.psfg.json"])
+    def test_written_and_read_back(self, tmp_path: Path, name: str) -> None:
+        """RAW and MATPOWER number the star point; the circuit stays the same."""
+        system = _read(tmp_path, _three_winding())
+        system.to_file(tmp_path / name)
+        again = System.from_file(tmp_path / name)
+        assert len(again.buses) == 4
+        assert [b.impedance_pu for b in again.branches] == pytest.approx(
+            [b.impedance_pu for b in system.branches]
+        )
+        assert [b.tap_ratio for b in again.branches] == pytest.approx([1.02, 1.0, 0.98])

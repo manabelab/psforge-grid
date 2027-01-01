@@ -20,7 +20,9 @@ Identifier Generation (unified id scheme, grid 0.11.0):
     type that could be read (same input file, same ids):
 
     - Bus: ``B{number}`` (e.g. ``B1`` from PSS/E bus number 1)
-    - Branch: ``BR{n}`` (BRANCH DATA and TRANSFORMER DATA share one sequence)
+    - Branch: ``BR{n}`` (BRANCH DATA and TRANSFORMER DATA share one sequence;
+      a three-winding transformer takes three numbers)
+    - Bus added for the star point of a three-winding transformer: ``STAR{n}``
     - Generator: ``G{n}`` / Load: ``LD{n}`` / Shunt: ``SH{n}``
 
     Connectivity is deliberately not encoded in the id (it would duplicate
@@ -420,14 +422,16 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     branches = _parse_branch_data(sections.get("BRANCH_DATA", []), builder, ids, revision)
     # Transformers (v34 format) are Branch elements too, so they continue the
     # branch sequence.
-    branches += _parse_transformer_data(
+    transformers, star_buses = _parse_transformer_data(
         sections.get("TRANSFORMER_DATA", []),
         base_mva,
-        {bus.id: bus.base_kv for bus in buses},
+        buses,
         builder,
         ids,
         start_order=float(len(branches)) + 1.0,
     )
+    branches += transformers
+    buses += star_buses
 
     _warn_unread_blocks(sections, builder)
 
@@ -1219,11 +1223,11 @@ class _RecordLines:
 def _parse_transformer_data(
     lines: list[tuple[int, str]],
     base_mva: float,
-    base_kv: dict[str, float],
+    buses: list[Bus],
     builder: ParseReportBuilder,
     ids: IdPool,
     start_order: float = 1.0,
-) -> list[Branch]:
+) -> tuple[list[Branch], list[Bus]]:
     """Parse TRANSFORMER DATA section (v34 format).
 
     In v34, transformer data spans multiple lines per transformer:
@@ -1236,24 +1240,31 @@ def _parse_transformer_data(
     Values are converted to p.u. on the system base as the codes CW, CZ and CM
     say (:mod:`psforge_grid.io._transformer_units`). A transformer that runs off
     the end of the block, or whose records cannot be read or converted, is
-    recorded in the report rather than dropped silently. What is not modelled (a
-    third winding) is noted there too, once for the whole block.
+    recorded in the report rather than dropped silently.
+
+    A three-winding transformer becomes three branches that meet at an added
+    bus, see :func:`_three_winding_values`.
 
     Args:
         lines: Numbered lines of the block.
         base_mva: System base MVA.
-        base_kv: Base voltage [kV] of every bus, by ``Bus.id``.
+        buses: Buses of the file.
         builder: Report being filled for this parse run.
         ids: Id pool of this parse run. Transformers get ``BR{n}`` like
-            branches.
+            branches, added buses get ``STAR{n}``.
         start_order: Order value for the first transformer; transformers
             continue the branch order sequence.
 
     Returns:
-        The transformers that could be read, as branches.
+        The transformers that could be read, as branches, and the buses added for
+        those with three windings.
     """
     cursor = _RecordLines(lines)
     branches: list[Branch] = []
+    star_buses: list[Bus] = []
+    star_count = 0  # also counts records that are skipped, so that no id is used twice
+    bus_by_id = {bus.id: bus for bus in buses}
+    base_kv = {bus.id: bus.base_kv for bus in buses}
     ignored = _IgnoredFields("TRANSFORMER DATA")
     order = start_order
 
@@ -1262,10 +1273,25 @@ def _parse_transformer_data(
         if text and not text.startswith("@"):
             try:
                 record = _read_transformer(cursor)
-                values, notes = _two_winding_values(record, base_mva, base_kv, ids)
+                star = None
+                if len(record.windings) == 3:
+                    star_count += 1
+                    star_id = ids.take(f"STAR{star_count}")
+                    star_order = float(len(buses) + len(star_buses)) + 1.0
+                    star = _star_bus(record, star_id, star_order, bus_by_id, ids)
+                    rows, notes = _three_winding_values(record, base_mva, base_kv, ids, star_id)
+                else:
+                    values, notes = _two_winding_values(record, base_mva, base_kv, ids)
+                    rows = [values]
                 # A record the model rejects still uses up its position.
-                id_, position, order = ids.take(f"BR{int(order)}"), order, order + 1.0
-                branches.append(Branch(id_, order=position, **values))
+                first_order, order = order, order + len(rows)
+                new = [
+                    Branch(ids.take(f"BR{int(first_order) + i}"), order=first_order + i, **row)
+                    for i, row in enumerate(rows)
+                ]
+                branches += new
+                if star is not None:
+                    star_buses.append(star)
             except (_RecordError, ValueError) as exc:
                 builder.skip(line_no, "TRANSFORMER DATA", str(exc), text)
             else:
@@ -1275,7 +1301,7 @@ def _parse_transformer_data(
         cursor.position += 1
 
     ignored.warn(builder)
-    return branches
+    return branches, star_buses
 
 
 @dataclass(frozen=True)
@@ -1351,7 +1377,7 @@ def _two_winding_values(
     winding1, winding2 = record.windings[:2]
     from_bus_id, to_bus_id = (ids.bus_ref(int(float(number))) for number in header[:2])
     from_kv, to_kv = (base_kv.get(bus_id, 0.0) for bus_id in (from_bus_id, to_bus_id))
-    cw, cz, cm = (_optional_int(header, index, 1) for index in (4, 5, 6))
+    cw, cz = (_optional_int(header, index, 1) for index in (4, 5))
 
     # A nominal voltage of 0 means "the base voltage of the bus".
     nomv_from, nomv_to = _optional_positive(winding1, 1), _optional_positive(winding2, 1)
@@ -1366,24 +1392,10 @@ def _two_winding_values(
         winding_mva,
         base_mva,
     )
-    mag1, mag2 = (_optional_number(header, index, 0.0) for index in (7, 8))
-    mag_g, mag_b = magnetizing_admittance(
-        mag1, mag2, cm, winding_mva, base_mva, nomv_from or from_kv, from_kv
-    )
-
     notes = []
-    if cz != 1 and nomv_from is not None and not math.isclose(nomv_from, from_kv, rel_tol=1e-6):
+    if cz != 1 and _differs_from_base(winding1, from_kv):
         notes.append(_NOMINAL_VOLTAGE_NOTE)
-    if cm == 2 and mag2 != 0.0 and mag_b == 0.0:
-        notes.append(
-            "have an exciting current (MAG2) smaller than the no-load loss (MAG1) alone requires. "
-            "mag_b was set to 0"
-        )
-    if len(record.windings) == 3:
-        notes.append(
-            "have three windings. Only windings 1 and 2 were read, as a two-winding "
-            "transformer; the third winding is absent from the model"
-        )
+    mag_g, mag_b = _magnetizing(record, base_mva, from_kv, notes)
 
     shift_angle = _float_or(winding1, 2, 0.0) * math.pi / 180.0
     # Wye-wye and delta-delta cannot be told apart from the angle alone.
@@ -1407,8 +1419,8 @@ def _two_winding_values(
         "nomv_from": nomv_from,
         "nomv_to": nomv_to,
         "sbase_mva": _optional_positive(record.impedance, 2),
-        "mag_g": mag_g or None,
-        "mag_b": mag_b or None,
+        "mag_g": mag_g,
+        "mag_b": mag_b,
         "is_xfmr": True,
     }
     return values, notes
@@ -1425,3 +1437,166 @@ def _winding_ratio(winding: list[str], code: int, base_kv: float) -> float:
     if not winding or winding[0] == "":
         return 1.0
     return turns_ratio(float(winding[0]), code, _optional_positive(winding, 1) or base_kv, base_kv)
+
+
+def _differs_from_base(winding: list[str], base_kv: float) -> bool:
+    """Whether the nominal voltage of a winding is given and is not that of its bus."""
+    nominal_kv = _optional_positive(winding, 1)
+    return nominal_kv is not None and not math.isclose(nominal_kv, base_kv, rel_tol=1e-6)
+
+
+def _magnetizing(
+    record: _TransformerRecord, base_mva: float, base_kv: float, notes: list[str]
+) -> tuple[float | None, float | None]:
+    """Return the magnetizing ``(g, b)`` at the bus of winding 1, None where there is none.
+
+    Args:
+        record: The transformer.
+        base_mva: System base MVA.
+        base_kv: Base voltage [kV] of the bus of winding 1.
+        notes: Receives what to note in the report.
+    """
+    code = _optional_int(record.header, 6, 1)
+    mag1, mag2 = (_optional_number(record.header, index, 0.0) for index in (7, 8))
+    g, b = magnetizing_admittance(
+        mag1,
+        mag2,
+        code,
+        _float_or(record.impedance, 2, base_mva),
+        base_mva,
+        _optional_positive(record.windings[0], 1) or base_kv,
+        base_kv,
+    )
+    if code == 2 and mag2 != 0.0 and b == 0.0:
+        notes.append(
+            "have an exciting current (MAG2) smaller than the no-load loss (MAG1) alone requires. "
+            "mag_b was set to 0"
+        )
+    return g or None, b or None
+
+
+#: STAT of a three-winding transformer: which windings (1 to 3) are in service.
+_WINDINGS_IN_SERVICE = {0: (), 1: (1, 2, 3), 2: (1, 3), 3: (1, 2), 4: (2, 3)}
+
+
+def _star_bus(
+    record: _TransformerRecord, id_: str, order: float, bus_by_id: dict[str, Bus], ids: IdPool
+) -> Bus:
+    """Return the bus added where the three windings of a transformer meet.
+
+    The point exists only in the equivalent circuit. It gets the base voltage,
+    area and zone of the bus of winding 1, and no ``number``, because the file
+    gives it none. The tag ``type:star_point`` tells it from a real bus.
+
+    Args:
+        record: The transformer.
+        id_: ``Bus.id`` to use.
+        order: Order value to use.
+        bus_by_id: Buses of the file.
+        ids: Id pool of this parse run.
+    """
+    first = bus_by_id.get(ids.bus_ref(int(float(record.header[0]))))
+    name = record.header[10] if len(record.header) > 10 else ""
+    return Bus(
+        id_,
+        bus_type=4 if _optional_int(record.header, 11, 1) == 0 else 1,
+        base_kv=first.base_kv if first else 0.0,
+        v_magnitude=_optional_number(record.impedance, 9, 1.0),
+        v_angle=math.radians(_optional_number(record.impedance, 10, 0.0)),
+        area=first.area if first else 1,
+        zone=first.zone if first else 1,
+        order=order,
+        name=name or None,
+        tags=("type:star_point",),
+    )
+
+
+def _three_winding_values(
+    record: _TransformerRecord,
+    base_mva: float,
+    base_kv: dict[str, float],
+    ids: IdPool,
+    star_id: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Convert a three-winding transformer to the values of three branches.
+
+    The file states the impedance between each pair of windings, measured with
+    the third one open. Three impedances that meet at a star point behave the
+    same when each pair adds up to the measured value, which gives::
+
+        z1 = (z12 + z31 - z23) / 2    and so on for z2, z3
+
+    One of them is often close to 0 or negative. That is a property of the
+    equivalent circuit, not a mistake in the data.
+
+    Args:
+        record: The transformer.
+        base_mva: System base MVA.
+        base_kv: Base voltage [kV] of every bus of the file, by ``Bus.id``.
+        ids: Id pool of this parse run.
+        star_id: ``Bus.id`` of the star point.
+
+    Returns:
+        The :class:`Branch` fields except ``id`` and ``order`` for windings 1, 2
+        and 3, each from its bus to the star point, and what to note in the
+        report.
+
+    Raises:
+        ValueError: If a field is unreadable or cannot be converted.
+    """
+    header = record.header
+    cw, cz = (_optional_int(header, index, 1) for index in (4, 5))
+    status = _optional_int(header, 11, 1)
+    if status not in _WINDINGS_IN_SERVICE:
+        raise ValueError(f"STAT={status} is not a known status of a three-winding transformer")
+
+    z12, z23, z31 = (
+        complex(
+            *series_impedance(
+                _float_or(record.impedance, i, 0.0),
+                _float_or(record.impedance, i + 1, 0.0),
+                cz,
+                _float_or(record.impedance, i + 2, base_mva),
+                base_mva,
+            )
+        )
+        for i in (0, 3, 6)
+    )
+    star_impedances = ((z12 + z31 - z23) / 2, (z12 + z23 - z31) / 2, (z23 + z31 - z12) / 2)
+
+    notes: list[str] = []
+    rows = []
+    for number, (winding, z) in enumerate(
+        zip(record.windings, star_impedances, strict=True), start=1
+    ):
+        bus_id = ids.bus_ref(int(float(header[number - 1])))
+        bus_kv = base_kv.get(bus_id, 0.0)
+        mag_g, mag_b = (
+            _magnetizing(record, base_mva, bus_kv, notes) if number == 1 else (None, None)
+        )
+        if cz != 1 and _differs_from_base(winding, bus_kv) and _NOMINAL_VOLTAGE_NOTE not in notes:
+            notes.append(_NOMINAL_VOLTAGE_NOTE)
+        rate_a = _float_or(winding, 3, 0.0)
+        rows.append(
+            {
+                "from_bus_id": bus_id,
+                "to_bus_id": star_id,
+                "r_pu": z.real,
+                "x_pu": z.imag,
+                "tap_ratio": _winding_ratio(winding, cw, bus_kv),
+                "shift_angle": math.radians(_float_or(winding, 2, 0.0)),
+                "rate_a": rate_a if rate_a > 0 else None,
+                "status": 1 if number in _WINDINGS_IN_SERVICE[status] else 0,
+                "circuit_id": header[3] if len(header) > 3 and header[3] != "" else "1",
+                "nomv_from": _optional_positive(winding, 1),
+                "mag_g": mag_g,
+                "mag_b": mag_b,
+                "is_xfmr": True,
+            }
+        )
+    if any(abs(z) < 1e-9 for z in star_impedances):
+        notes.append(
+            "have three windings, one of which has no impedance in the equivalent circuit. A "
+            "calculation may refuse that branch"
+        )
+    return rows, notes

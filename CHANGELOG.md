@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   impedance multiplied by the square of that ratio, because a branch has its only
   ratio at the other end. It used to be off by that factor. A winding voltage of 0
   is no longer read as 1.0; the record is skipped.
+- **Three-winding transformers of a RAW file are read whole**, as three branches that
+  meet at an added bus (`STAR1`, tag `type:star_point`, no `number`). Only windings 1
+  and 2 were read before, so whatever was behind the third one was cut off. The
+  system has one bus more than the file for each of them.
 - The RAW writer gives shunts without a `shunt_id` different identifiers at one bus.
   All of them used to be written as `'1'`.
 

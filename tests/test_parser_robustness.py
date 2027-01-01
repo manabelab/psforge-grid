@@ -502,15 +502,6 @@ class TestUnsupportedRawContentWarns:
         assert system.parse_report is not None
         assert system.parse_report.is_clean
 
-    def test_three_winding_transformer(self, tmp_path: Path) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, 2, "8")
-        lines.insert(first + 4, " 1.0,0.0,0.0")
-        system, message = self._read(tmp_path, lines)
-        assert message.startswith("TRANSFORMER DATA: 1 record(s)")
-        assert "third winding is absent" in message
-        assert len(system.branches) == 20
-
     def test_switching_devices_are_not_read_as_transformers(self, tmp_path: Path) -> None:
         lines, first = self._ieee14()
         lines[first - 1 : first] = [
@@ -525,9 +516,9 @@ class TestUnsupportedRawContentWarns:
         assert len(system.branches) == 20
 
     def test_warning_reaches_validation_and_llm_context(self, tmp_path: Path) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, 2, "8")
-        lines.insert(first + 4, " 1.0,0.0,0.0")
+        lines, _ = self._ieee14()
+        first = next(i for i, x in enumerate(lines) if "BEGIN LOAD DATA" in x) + 1
+        self._set(lines, first, 7, "25.0")
         system, message = self._read(tmp_path, lines)
         assert {"level": "warning", "message": message} in system.validate_detailed()
         assert f"### Source File Warnings:\n- {message}" in system.to_llm_context()
