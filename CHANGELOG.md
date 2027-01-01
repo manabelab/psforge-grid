@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the case was saved with. They were left out, so bus voltages of a case that
   depends on them were wrong. They carry the tag `type:switched_shunt`. Automatic
   switching is not modelled, and a warning says so.
+- **The unit codes of RAW transformers are applied.** `CW`, `CZ` and `CM` other than
+  1 gave a warning and values in the wrong unit: with `CZ=2`, a 50 MVA transformer on
+  a 100 MVA base came out at half its impedance. A record that cannot be converted
+  (unknown code, missing MVA base or bus voltage) is skipped and announced.
+- A RAW transformer with a winding 2 ratio (`WINDV2`) other than 1.0 pu has its
+  impedance multiplied by the square of that ratio, because a branch has its only
+  ratio at the other end. It used to be off by that factor. A winding voltage of 0
+  is no longer read as 1.0; the record is skipped.
 - The RAW writer gives shunts without a `shunt_id` different identifiers at one bus.
   All of them used to be written as `'1'`.
 

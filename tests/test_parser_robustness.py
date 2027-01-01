@@ -502,30 +502,12 @@ class TestUnsupportedRawContentWarns:
         assert system.parse_report is not None
         assert system.parse_report.is_clean
 
-    @pytest.mark.parametrize(("field", "code"), [(4, "CW"), (5, "CZ")])
-    def test_unit_codes(self, tmp_path: Path, field: int, code: str) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, field, "2")
-        self._set(lines, first + 4, field, "2")
-        system, message = self._read(tmp_path, lines)
-        assert f"2 transformer(s), first at line {first + 1}, have {code} other than 1" in message
-        assert len(system.branches) == 20
-
-    def test_magnetizing_code_matters_only_with_magnetizing_data(self, tmp_path: Path) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, 6, "2")
-        system = System.from_raw(_write(tmp_path, "zero.raw", "\n".join(lines) + "\n"))
-        assert system.parse_report is not None
-        assert system.parse_report.is_clean
-        self._set(lines, first, 7, "1000.0")
-        assert "CM other than 1" in self._read(tmp_path, lines)[1]
-
     def test_three_winding_transformer(self, tmp_path: Path) -> None:
         lines, first = self._ieee14()
         self._set(lines, first, 2, "8")
         lines.insert(first + 4, " 1.0,0.0,0.0")
         system, message = self._read(tmp_path, lines)
-        assert "1 transformer(s)" in message
+        assert message.startswith("TRANSFORMER DATA: 1 record(s)")
         assert "third winding is absent" in message
         assert len(system.branches) == 20
 
@@ -544,7 +526,8 @@ class TestUnsupportedRawContentWarns:
 
     def test_warning_reaches_validation_and_llm_context(self, tmp_path: Path) -> None:
         lines, first = self._ieee14()
-        self._set(lines, first, 5, "2")
+        self._set(lines, first, 2, "8")
+        lines.insert(first + 4, " 1.0,0.0,0.0")
         system, message = self._read(tmp_path, lines)
         assert {"level": "warning", "message": message} in system.validate_detailed()
         assert f"### Source File Warnings:\n- {message}" in system.to_llm_context()

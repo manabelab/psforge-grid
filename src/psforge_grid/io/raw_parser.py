@@ -79,11 +79,17 @@ from __future__ import annotations
 
 import contextlib
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from psforge_grid.io._finish_load import finish_load
 from psforge_grid.io._id_pool import IdPool
+from psforge_grid.io._transformer_units import (
+    magnetizing_admittance,
+    series_impedance,
+    turns_ratio,
+)
 from psforge_grid.io.errors import (
     FileFormatError,
     UnsupportedVersionError,
@@ -416,6 +422,8 @@ def _parse_raw_impl(filepath: str | Path, *, strict: bool = False) -> System:
     # branch sequence.
     branches += _parse_transformer_data(
         sections.get("TRANSFORMER_DATA", []),
+        base_mva,
+        {bus.id: bus.base_kv for bus in buses},
         builder,
         ids,
         start_order=float(len(branches)) + 1.0,
@@ -1208,40 +1216,10 @@ class _RecordLines:
         return _split_fields(self.current[1])
 
 
-#: What to report when a transformer uses an option that is read past.
-_TRANSFORMER_NOTES = {
-    "CW": "have CW other than 1. CW is not applied: tap_ratio is WINDV1/WINDV2 as written, "
-    "so it may not be in p.u. of the bus base voltages",
-    "CZ": "have CZ other than 1. CZ is not applied: r_pu and x_pu are the values as written, "
-    "so they may not be in p.u. on the system MVA base",
-    "CM": "have CM other than 1. CM is not applied: mag_g and mag_b are the values as written, "
-    "so they may not be in p.u. on the system MVA base",
-    "K": "have three windings. Only windings 1 and 2 were read, as a two-winding "
-    "transformer; the third winding is absent from the model",
-}
-
-
-def _unapplied_options(header: list[str]) -> list[str]:
-    """Return the :data:`_TRANSFORMER_NOTES` keys that apply to one transformer.
-
-    Args:
-        header: Fields of the first line of the record.
-    """
-    options = [
-        name
-        for name, index in (("CW", 4), ("CZ", 5), ("CM", 6))
-        if _optional_int(header, index, 1) != 1
-    ]
-    # With no magnetizing admittance there is nothing for CM to change.
-    if "CM" in options and not any(_optional_nonzero(header, i) for i in (7, 8)):
-        options.remove("CM")
-    if _optional_int(header, 2, 0) != 0:
-        options.append("K")
-    return options
-
-
 def _parse_transformer_data(
     lines: list[tuple[int, str]],
+    base_mva: float,
+    base_kv: dict[str, float],
     builder: ParseReportBuilder,
     ids: IdPool,
     start_order: float = 1.0,
@@ -1255,13 +1233,16 @@ def _parse_transformer_data(
     - Line 4: WINDV2, NOMV2, ... (winding 2 data for 2-winding)
     - (Optional Line 5: WINDV3, ... for 3-winding transformers)
 
-    A transformer that runs off the end of the block, or whose records cannot be
-    read, is recorded in the report rather than dropped silently. Options that
-    are not applied (CW, CZ, CM, a third winding) are noted there too, once per
-    option for the whole block.
+    Values are converted to p.u. on the system base as the codes CW, CZ and CM
+    say (:mod:`psforge_grid.io._transformer_units`). A transformer that runs off
+    the end of the block, or whose records cannot be read or converted, is
+    recorded in the report rather than dropped silently. What is not modelled (a
+    third winding) is noted there too, once for the whole block.
 
     Args:
         lines: Numbered lines of the block.
+        base_mva: System base MVA.
+        base_kv: Base voltage [kV] of every bus, by ``Bus.id``.
         builder: Report being filled for this parse run.
         ids: Id pool of this parse run. Transformers get ``BR{n}`` like
             branches.
@@ -1273,14 +1254,15 @@ def _parse_transformer_data(
     """
     cursor = _RecordLines(lines)
     branches: list[Branch] = []
+    ignored = _IgnoredFields("TRANSFORMER DATA")
     order = start_order
-    unapplied: dict[str, list[int]] = {name: [] for name in _TRANSFORMER_NOTES}
 
     while cursor.remaining > 0:
         line_no, text = cursor.current
         if text and not text.startswith("@"):
             try:
-                values = _read_transformer(cursor, ids)
+                record = _read_transformer(cursor)
+                values, notes = _two_winding_values(record, base_mva, base_kv, ids)
                 # A record the model rejects still uses up its position.
                 id_, position, order = ids.take(f"BR{int(order)}"), order, order + 1.0
                 branches.append(Branch(id_, order=position, **values))
@@ -1288,89 +1270,158 @@ def _parse_transformer_data(
                 builder.skip(line_no, "TRANSFORMER DATA", str(exc), text)
             else:
                 builder.record_read()
-                for name in _unapplied_options(_split_fields(text)):
-                    unapplied[name].append(line_no)
+                for note in notes:
+                    ignored.note(line_no, note)
         cursor.position += 1
 
-    for name, line_nos in unapplied.items():
-        if line_nos:
-            builder.warn(
-                f"TRANSFORMER DATA: {len(line_nos)} transformer(s), first at line "
-                f"{line_nos[0]}, {_TRANSFORMER_NOTES[name]}"
-            )
-
+    ignored.warn(builder)
     return branches
 
 
-def _read_transformer(cursor: _RecordLines, ids: IdPool) -> dict[str, Any]:
-    """Read one transformer, leaving the cursor on the last line of its record.
+@dataclass(frozen=True)
+class _TransformerRecord:
+    """The fields of one transformer, line by line.
+
+    Attributes:
+        header: Line 1, from I to STAT and beyond.
+        impedance: Line 2.
+        windings: Lines 3 and 4, and 5 if there are three windings.
+    """
+
+    header: list[str]
+    impedance: list[str]
+    windings: list[list[str]]
+
+
+def _read_transformer(cursor: _RecordLines) -> _TransformerRecord:
+    """Read the lines of one transformer, leaving the cursor on the last one.
 
     Args:
         cursor: Positioned on the first line of the record.
-        ids: Id pool of this parse run.
-
-    Returns:
-        The :class:`Branch` fields of the transformer, except ``id`` and ``order``.
 
     Raises:
-        _RecordError: If a required field is missing or the block ends first.
-        ValueError: If a field is present but unreadable.
+        _RecordError: If I, J or K is missing or the block ends first.
     """
-    # Line 1: I, J, K, CKT, CW, CZ, CM, MAG1, MAG2, NMETR, NAME, STAT, ...
     header = _split_fields(cursor.current[1])
-    from_num = _required_int(header, 0, "I")
-    to_num = _required_int(header, 1, "J")
-    is_three_winding = _required_int(header, 2, "K") != 0
-    status = 1
-    if len(header) > 11:
-        with contextlib.suppress(ValueError):
-            status = int(header[11])
+    for index, name in enumerate("IJK"):
+        _required_int(header, index, name)
+    winding_count = 3 if int(float(header[2])) != 0 else 2
 
-    line_count = 5 if is_three_winding else 4
+    line_count = 2 + winding_count
     if cursor.remaining < line_count:
         cursor.position += cursor.remaining  # nothing after this can be a whole record
         raise _RecordError(f"record needs {line_count} lines but the block ends first")
 
-    # Line 2: R1-2, X1-2, SBASE1-2, ...
     impedance = cursor.next_fields()
-    r_pu = _float_or(impedance, 0, 0.0)
-    x_pu = _float_or(impedance, 1, 0.0)
+    return _TransformerRecord(
+        header, impedance, [cursor.next_fields() for _ in range(winding_count)]
+    )
 
-    # Line 3: WINDV1, NOMV1, ANG1, RATE1-1, ...
-    winding1 = cursor.next_fields()
-    windv1 = _float_or(winding1, 0, 1.0)
+
+#: Said of a transformer whose impedance may be read differently by other tools.
+_NOMINAL_VOLTAGE_NOTE = (
+    "have CZ other than 1 and a nominal winding voltage that differs from the bus base voltage. "
+    "r_pu and x_pu were converted on the bus base voltage; some tools use the winding voltage"
+)
+
+
+def _two_winding_values(
+    record: _TransformerRecord, base_mva: float, base_kv: dict[str, float], ids: IdPool
+) -> tuple[dict[str, Any], list[str]]:
+    """Convert a transformer to the values of a :class:`Branch`.
+
+    The file states a ratio for each winding, with the impedance between them;
+    a branch has one ratio, at the from side. Moving the ratio of winding 2
+    across the impedance multiplies the impedance by its square.
+
+    Args:
+        record: The transformer.
+        base_mva: System base MVA.
+        base_kv: Base voltage [kV] of every bus, by ``Bus.id``.
+        ids: Id pool of this parse run.
+
+    Returns:
+        The :class:`Branch` fields except ``id`` and ``order``, and what to note
+        in the report.
+
+    Raises:
+        ValueError: If a field is unreadable or cannot be converted.
+    """
+    header = record.header
+    winding1, winding2 = record.windings[:2]
+    from_bus_id, to_bus_id = (ids.bus_ref(int(float(number))) for number in header[:2])
+    from_kv, to_kv = (base_kv.get(bus_id, 0.0) for bus_id in (from_bus_id, to_bus_id))
+    cw, cz, cm = (_optional_int(header, index, 1) for index in (4, 5, 6))
+
+    # A nominal voltage of 0 means "the base voltage of the bus".
+    nomv_from, nomv_to = _optional_positive(winding1, 1), _optional_positive(winding2, 1)
+    ratio1 = _winding_ratio(winding1, cw, from_kv)
+    ratio2 = _winding_ratio(winding2, cw, to_kv)
+
+    winding_mva = _float_or(record.impedance, 2, base_mva)
+    r_pu, x_pu = series_impedance(
+        _float_or(record.impedance, 0, 0.0),
+        _float_or(record.impedance, 1, 0.0),
+        cz,
+        winding_mva,
+        base_mva,
+    )
+    mag1, mag2 = (_optional_number(header, index, 0.0) for index in (7, 8))
+    mag_g, mag_b = magnetizing_admittance(
+        mag1, mag2, cm, winding_mva, base_mva, nomv_from or from_kv, from_kv
+    )
+
+    notes = []
+    if cz != 1 and nomv_from is not None and not math.isclose(nomv_from, from_kv, rel_tol=1e-6):
+        notes.append(_NOMINAL_VOLTAGE_NOTE)
+    if cm == 2 and mag2 != 0.0 and mag_b == 0.0:
+        notes.append(
+            "have an exciting current (MAG2) smaller than the no-load loss (MAG1) alone requires. "
+            "mag_b was set to 0"
+        )
+    if len(record.windings) == 3:
+        notes.append(
+            "have three windings. Only windings 1 and 2 were read, as a two-winding "
+            "transformer; the third winding is absent from the model"
+        )
+
     shift_angle = _float_or(winding1, 2, 0.0) * math.pi / 180.0
-    rate_a = _float_or(winding1, 3, 0.0)
-
-    # Line 4: WINDV2, NOMV2, ...
-    winding2 = cursor.next_fields()
-    windv2 = _float_or(winding2, 0, 1.0)
-
-    # Line 5: WINDV3, ... Not modelled; the caller notes it in the report.
-    if is_three_winding:
-        cursor.next_fields()
-
     # Wye-wye and delta-delta cannot be told apart from the angle alone.
     winding_connection = None
     if abs(shift_angle) > 0.1:  # ~5.7 degrees
         winding_connection = "delta-wye" if shift_angle > 0 else "wye-delta"
 
-    return {
-        "from_bus_id": ids.bus_ref(from_num),
-        "to_bus_id": ids.bus_ref(to_num),
-        "r_pu": r_pu,
-        "x_pu": x_pu,
+    rate_a = _float_or(winding1, 3, 0.0)
+    values = {
+        "from_bus_id": from_bus_id,
+        "to_bus_id": to_bus_id,
+        "r_pu": r_pu * ratio2**2,
+        "x_pu": x_pu * ratio2**2,
         "b_pu": 0.0,  # Transformers have no line charging
-        "tap_ratio": windv1 / windv2 if windv2 != 0 else windv1,
+        "tap_ratio": ratio1 / ratio2,
         "shift_angle": shift_angle,
         "rate_a": rate_a if rate_a > 0 else None,
-        "status": status,
+        "status": _optional_int(header, 11, 1),
         "circuit_id": header[3] if len(header) > 3 and header[3] != "" else "1",
         "winding_connection": winding_connection,
-        "nomv_from": _optional_positive(winding1, 1),
-        "nomv_to": _optional_positive(winding2, 1),
-        "sbase_mva": _optional_positive(impedance, 2),
-        "mag_g": _optional_nonzero(header, 7),
-        "mag_b": _optional_nonzero(header, 8),
+        "nomv_from": nomv_from,
+        "nomv_to": nomv_to,
+        "sbase_mva": _optional_positive(record.impedance, 2),
+        "mag_g": mag_g or None,
+        "mag_b": mag_b or None,
         "is_xfmr": True,
     }
+    return values, notes
+
+
+def _winding_ratio(winding: list[str], code: int, base_kv: float) -> float:
+    """Return the ratio of one winding in p.u. of the base voltage of its bus.
+
+    Args:
+        winding: WINDV, NOMV, ...
+        code: CW.
+        base_kv: Base voltage [kV] of the bus; 0 if the file does not state it.
+    """
+    if not winding or winding[0] == "":
+        return 1.0
+    return turns_ratio(float(winding[0]), code, _optional_positive(winding, 1) or base_kv, base_kv)
