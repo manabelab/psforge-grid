@@ -94,6 +94,9 @@ rewired — and `order` carries the same file position as a float.
   (see Changed), the file is not refused and the data is kept as the file states it, also with `strict=True`.
 - The base case of a scenario file can be in any format `System.from_file()`
   reads. Only psforge-grid JSON was accepted before.
+- `psforge-grid show` has the element types `shunts` and `generator_costs`, which
+  `all` now includes, and `--tag`, which finds elements as `System.find_by_tags()`
+  does.
 
 ### Changed
 
@@ -153,6 +156,16 @@ rewired — and `order` carries the same file position as a float.
 
 ### Fixed
 
+- **`psforge-grid diff` reported "No differences found" for files that differ.** It
+  compared a few fields of buses, branches and loads only. It now compares every
+  field of every element type and of the system itself. Values are no longer
+  rounded in the output, and differences under 1e-6 are no longer hidden. Files of
+  different formats show more changes than before, because a format that does not
+  store a field leaves it empty.
+- `psforge-grid show all -f json` prints one JSON object. It printed one per element
+  type, which no JSON parser reads.
+- JSON and CSV output of the CLI is no longer broken at the terminal width, and
+  names with square brackets are printed as they are.
 - **PSS/E RAW v34: lines with a blank `NAME` were read as out of service**, with
   a clean parse report. The record was taken for the v33 layout, so the status
   came from a rating column. Affects 0.10.0 only; the layout now follows the

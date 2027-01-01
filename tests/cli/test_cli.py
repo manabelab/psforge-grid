@@ -9,10 +9,14 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from psforge_grid.cli.app import app
+from psforge_grid.models import Branch, Bus, Generator, GeneratorCost, Load, Shunt, System
+from psforge_grid.models.diagram import BusPosition, DiagramData
 
 runner = CliRunner()
 
@@ -21,6 +25,32 @@ def strip_ansi(text: str) -> str:
     """Remove ANSI escape codes from text."""
     ansi_pattern = re.compile(r"\x1b\[[0-9;]*m")
     return ansi_pattern.sub("", text)
+
+
+def _system_with_all_types() -> System:
+    """A two-bus system with one element of every other type."""
+    return System(
+        buses=[
+            Bus("B1", bus_type=3, tags=["area:east"]),
+            Bus("B2", bus_type=1, tags=["area:west"]),
+        ],
+        branches=[Branch("BR1", "B1", "B2", r_pu=0.01, x_pu=0.1)],
+        generators=[Generator("G1", bus_id="B1", p_gen=0.5)],
+        loads=[Load("LD1", bus_id="B2", p_load=0.5, tags=["kind:factory"])],
+        shunts=[Shunt("SH1", bus_id="B2", b_pu=0.19)],
+        generator_costs=[
+            GeneratorCost("GC1", generator_id="G1", model=2, coefficients=[0.01, 20.0, 0.0])
+        ],
+    )
+
+
+def _diff(folder: Path) -> dict[str, Any]:
+    """Compare a.psfg.json and b.psfg.json in a folder."""
+    files = [str(folder / "a.psfg.json"), str(folder / "b.psfg.json")]
+    result = runner.invoke(app, ["diff", *files, "-f", "json"])
+    assert result.exit_code == 0
+    data: dict[str, Any] = json.loads(result.stdout)
+    return data
 
 
 # Path to test fixtures
@@ -561,6 +591,165 @@ class TestDiffCommand:
         assert result.exit_code == 0
         data = json.loads(result.stdout)
         assert data["summary"]["total_changes"] > 0
+
+    @pytest.mark.parametrize(
+        ("element_id", "field", "value"),
+        [
+            ("B2", "base_kv", 66.0),
+            ("B2", "tags", ["area:west"]),
+            ("BR1", "rate_a", 1.23),
+            ("G1", "p_gen", 9.9),
+            ("LD1", "status", 0),
+            ("SH1", "b_pu", 5.0),
+            ("GC1", "coefficients", [0.01, 25.0, 0.0]),
+        ],
+    )
+    def test_diff_finds_a_change_of_any_field(
+        self, tmp_path: Path, element_id: str, field: str, value: object
+    ) -> None:
+        system = _system_with_all_types()
+        if field == "tags":
+            system.update(element_id, tags=[])
+        old = getattr(system.get_element(element_id), field)
+        system.to_json(tmp_path / "a.psfg.json")
+        system.update(element_id, **{field: value})
+        system.to_json(tmp_path / "b.psfg.json")
+
+        (change,) = _diff(tmp_path)["changes"]
+        old = list(old) if isinstance(old, tuple) else old
+        assert change["id"] == element_id
+        assert change["fields"] == {field: {"base": old, "modified": value}}
+
+    def test_diff_finds_a_change_of_a_small_value(self, tmp_path: Path) -> None:
+        """1e-7 pu doubled is a change, however small the difference is."""
+        system = _system_with_all_types()
+        system.update("BR1", r_pu=1e-7)
+        system.to_json(tmp_path / "a.psfg.json")
+        system.update("BR1", r_pu=2e-7)
+        system.to_json(tmp_path / "b.psfg.json")
+        assert [c["id"] for c in _diff(tmp_path)["changes"]] == ["BR1"]
+
+    def test_diff_ignores_floating_point_rounding(self, tmp_path: Path) -> None:
+        system = _system_with_all_types()
+        system.update("LD1", p_load=0.3)
+        system.to_json(tmp_path / "a.psfg.json")
+        system.update("LD1", p_load=0.1 + 0.2)
+        system.to_json(tmp_path / "b.psfg.json")
+        assert _diff(tmp_path)["changes"] == []
+
+    def test_diff_finds_changes_of_the_system_itself(self, tmp_path: Path) -> None:
+        system = _system_with_all_types()
+        system.to_json(tmp_path / "a.psfg.json")
+        system.base_mva = 1000.0
+        system.case_time = "2026-08"
+        system.to_json(tmp_path / "b.psfg.json")
+        (change,) = _diff(tmp_path)["changes"]
+        assert change["type"] == "system"
+        assert change["fields"] == {
+            "base_mva": {"base": 100.0, "modified": 1000.0},
+            "case_time": {"base": None, "modified": "2026-08"},
+        }
+
+    def test_diff_says_that_a_diagram_differs_without_its_coordinates(self, tmp_path: Path) -> None:
+        system = _system_with_all_types()
+        system.diagram_schematic = DiagramData(bus_positions={"B1": BusPosition(x=0.0, y=0.0)})
+        system.to_json(tmp_path / "a.psfg.json")
+        system.diagram_schematic = DiagramData(bus_positions={"B1": BusPosition(x=5.0, y=0.0)})
+        system.to_json(tmp_path / "b.psfg.json")
+        (change,) = _diff(tmp_path)["changes"]
+        assert change["fields"] == {
+            "diagram_schematic": {"base": "layout", "modified": "different layout"}
+        }
+
+    def test_diff_lists_added_and_removed_elements_in_file_order(self, tmp_path: Path) -> None:
+        system = _system_with_all_types()
+        system.to_json(tmp_path / "a.psfg.json")
+        system.remove("SH1")
+        system.add_load(Load("LD10", bus_id="B2", p_load=0.1))
+        system.add_load(Load("LD2", bus_id="B2", p_load=0.1))
+        system.to_json(tmp_path / "b.psfg.json")
+        assert [(c["action"], c["id"]) for c in _diff(tmp_path)["changes"]] == [
+            ("added", "LD10"),
+            ("added", "LD2"),
+            ("removed", "SH1"),
+        ]
+
+    def test_diff_text_shows_values_in_brackets(self, tmp_path: Path) -> None:
+        """A name such as ``[red]`` is text, not a color."""
+        system = _system_with_all_types()
+        system.to_json(tmp_path / "a.psfg.json")
+        system.update("B2", name="[red]")
+        system.to_json(tmp_path / "b.psfg.json")
+        result = runner.invoke(
+            app, ["diff", str(tmp_path / "a.psfg.json"), str(tmp_path / "b.psfg.json")]
+        )
+        assert "→ [red]" in strip_ansi(result.stdout)
+
+
+class TestShowMoreTypes:
+    """Shunts, generator costs, tags and the 'all' output."""
+
+    @pytest.fixture
+    def path(self, tmp_path: Path) -> str:
+        path = tmp_path / "small.psfg.json"
+        _system_with_all_types().to_json(path)
+        return str(path)
+
+    def test_show_shunts(self, path: str) -> None:
+        result = runner.invoke(app, ["show", path, "shunts", "-f", "json"])
+        assert json.loads(result.stdout) == {
+            "shunts": [{"id": "SH1", "bus_id": "B2", "g_pu": 0.0, "b_pu": 0.19, "in_service": True}]
+        }
+
+    def test_show_generator_costs(self, path: str) -> None:
+        result = runner.invoke(app, ["show", path, "generator_costs", "-f", "json"])
+        (cost,) = json.loads(result.stdout)["generator_costs"]
+        assert cost["generator_id"] == "G1"
+        assert cost["model_name"] == "polynomial"
+        assert cost["coefficients"] == [0.01, 20.0, 0.0]
+
+    @pytest.mark.parametrize("format", ["table", "summary", "csv"])
+    @pytest.mark.parametrize(
+        ("element", "expected"), [("shunts", "0.19"), ("generator_costs", "20")]
+    )
+    def test_other_formats(self, path: str, format: str, element: str, expected: str) -> None:
+        result = runner.invoke(app, ["show", path, element, "-f", format])
+        assert result.exit_code == 0
+        assert expected in result.stdout
+
+    def test_all_is_one_json_object(self, path: str) -> None:
+        result = runner.invoke(app, ["show", path, "all", "-f", "json"])
+        data = json.loads(result.stdout)
+        assert {name: len(elements) for name, elements in data.items()} == {
+            "buses": 2,
+            "branches": 1,
+            "generators": 1,
+            "loads": 1,
+            "shunts": 1,
+            "generator_costs": 1,
+        }
+
+    def test_json_keeps_long_names_and_brackets(self, tmp_path: Path) -> None:
+        name = "[bold] " + "substation " * 20
+        path = tmp_path / "long.psfg.json"
+        System(buses=[Bus("B1", bus_type=3, name=name)]).to_json(path)
+        result = runner.invoke(app, ["show", str(path), "buses", "-f", "json"])
+        assert json.loads(result.stdout)["buses"][0]["name"] == name
+
+    def test_tag_finds_elements_through_their_bus(self, path: str) -> None:
+        result = runner.invoke(app, ["show", path, "all", "-t", "area:west", "-f", "json"])
+        data = json.loads(result.stdout)
+        found = [element["id"] for elements in data.values() for element in elements]
+        assert found == ["B2", "BR1", "LD1", "SH1"]
+
+    def test_several_tags_are_all_required(self, path: str) -> None:
+        command = ["show", path, "loads", "-f", "json", "-t", "area:west", "-t"]
+        assert len(json.loads(runner.invoke(app, [*command, "kind:factory"]).stdout)["loads"]) == 1
+        assert json.loads(runner.invoke(app, [*command, "kind:home"]).stdout)["loads"] == []
+
+    def test_cost_is_found_by_its_generator(self, path: str) -> None:
+        result = runner.invoke(app, ["show", path, "generator_costs", "G1", "-f", "json"])
+        assert [c["id"] for c in json.loads(result.stdout)["generator_costs"]] == ["GC1"]
 
 
 # =========================================================================
