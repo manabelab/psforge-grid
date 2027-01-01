@@ -164,6 +164,8 @@ rewired — and `order` carries the same file position as a float.
   store a field leaves it empty.
 - `psforge-grid show all -f json` prints one JSON object. It printed one per element
   type, which no JSON parser reads.
+- `psforge-grid validate` exits with code 1 when it finds an error in every output
+  format. With `-f json` and `-f summary` it reported `FAILED` and exited with 0.
 - JSON and CSV output of the CLI is no longer broken at the terminal width, and
   names with square brackets are printed as they are.
 - **PSS/E RAW v34: lines with a blank `NAME` were read as out of service**, with
@@ -185,7 +187,16 @@ rewired — and `order` carries the same file position as a float.
   their requirement below 0.11.
 - Renames are deliberately loud: code using `branch.from_bus` or
   `Bus(bus_id=1, ...)` fails with `AttributeError`/`TypeError` instead of
-  silently comparing an int to a string.
+  silently comparing an int to a string. Lookups are the exception:
+  `system.get_bus(14)` returns `None`, and has to become `system.get_bus("B14")`.
+- Scenario files are not migrated. One whose `match` names old fields or integer
+  buses still loads, but `ScenarioSet.resolve()` raises "No branches matched
+  criteria". Replace `{"from_bus": 1, "to_bus": 5}` with
+  `{"from_bus_id": "B1", "to_bus_id": "B5"}`, and `{"bus_id": 14}` with
+  `{"bus_id": "B14"}`.
+- Do not give a format 2.0 `.psfg.json` file to psforge-grid 0.10.0. It does not
+  refuse the file: it skips every element and returns an empty system, which only
+  `System.parse_report` shows. Convert shared files once every reader is on 0.11.
 
 ## [0.10.0] - 2026-09-16
 

@@ -50,7 +50,7 @@ psforge-grid show case14.m buses -f json
 | **Educational design** | Rich docstrings, clear naming | Varies |
 | **Type hints** | Complete type annotations | Often missing |
 | **CLI included** | Yes, with multiple output formats | Usually separate |
-| **Multi-format I/O** | 5 formats: RAW (v33/v34), MATPOWER, OpenDSS, psforge JSON | Usually single format |
+| **Multi-format I/O** | 4 formats: RAW (v33/v34), MATPOWER, OpenDSS, psforge JSON | Usually single format |
 
 ## Overview
 
@@ -58,7 +58,7 @@ psforge-grid serves as the **Hub** of the psforge ecosystem, providing:
 
 - Common data classes (`System`, `Bus`, `Branch`, `Generator`, `GeneratorCost`, `Load`, `Shunt`)
 - **Diagram data** (`DiagramData`, `BusPosition`, `BranchRoute`) for single-line diagram layouts and GIS coordinates
-- **Parsers & Writers** for 7 formats (see [Supported Formats](#supported-formats))
+- **Parsers & Writers** for 4 formats and scenario files (see [Supported Formats](#supported-formats))
 - **Factory pattern**: `ParserFactory` / `WriterFactory` for format-agnostic I/O
 - **Scenario loading**: Base case + differential modifications for N-1 / parametric studies
 - OPF data support (`GeneratorCost` with polynomial and piecewise-linear cost models)
@@ -118,7 +118,12 @@ Supports [MATPOWER](https://matpower.app/) `.m` files, including [pglib-opf](htt
 system = System.from_matpower("pglib_opf_case14_ieee.m")
 for cost in system.generator_costs:
     print(cost.to_description())
-    # "Generator Cost (polynomial, degree 2): 0.0430 * P^2 + 20.00 * P + 0.00"
+
+# Generator Cost GC1 for generator G1: Polynomial
+#   Coefficients: [0.0, 7.920951, 0.0]
+#   Cost function: 0.0000*P^2 + 7.9210*P + 0.0000
+#   Startup: $0.00, Shutdown: $0.00
+# ...
 ```
 
 </details>
@@ -236,9 +241,11 @@ psforge-grid checks only what is wrong in any system. What one kind of analysis 
 | **to_description()** | Human/LLM-readable output methods |
 
 ```python
-bus = system.get_bus(14)
+bus = system.get_bus("B14")
 print(bus.to_description())
-# Output: "Bus 14 (LOAD_BUS): 13.8 kV, PQ type"
+# Bus B14 [#14]: PQ (Load) at 1.0 kV
+#   Voltage: 1.0000 pu @ 0.00°
+#   Limits: 0.94 - 1.06 pu
 ```
 
 ### CLI for LLM Integration
