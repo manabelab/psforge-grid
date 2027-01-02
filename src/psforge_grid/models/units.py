@@ -51,8 +51,8 @@ Seconds = Annotated[float, Unit("s", minimum=0.0)]
 Ratio = Annotated[float, Unit("1")]
 CostUSD = Annotated[float, Unit("$")]
 
-# Units of calculation results. No element uses them; they are here so that the
-# packages that calculate do not each define their own.
+# Units used mostly by calculation results. They are here so that the packages
+# that calculate do not each define their own.
 PowerMW = Annotated[float, Unit("MW")]
 PowerMvar = Annotated[float, Unit("Mvar")]
 CurrentKA = Annotated[float, Unit("kA", minimum=0.0)]
@@ -127,3 +127,44 @@ def validate_units(element: object) -> None:
             raise ValueError(
                 f"Invalid {name}: {value!r}. Must be at least {unit.minimum:g} [{unit.symbol}]."
             )
+
+
+def validate_range(
+    name: str,
+    value: float | None,
+    *,
+    minimum: float | None = None,
+    above: float | None = None,
+    maximum: float | None = None,
+) -> None:
+    """Check a limit that belongs to one field and not to its unit.
+
+    Args:
+        name: Field name, for the message.
+        value: Value of the field. None is accepted.
+        minimum: Smallest value allowed.
+        above: Value that the field must exceed.
+        maximum: Largest value allowed.
+
+    Raises:
+        ValueError: If the value is outside the range, or infinite.
+    """
+    if value is None:
+        return
+    limits = []
+    if minimum is not None:
+        limits.append((value >= minimum, f"at least {minimum:g}"))
+    if above is not None:
+        limits.append((value > above, f"above {above:g}"))
+    if maximum is not None:
+        limits.append((value <= maximum, f"at most {maximum:g}"))
+    if math.isinf(value) or not all(ok for ok, _ in limits):
+        raise ValueError(
+            f"Invalid {name}: {value!r}. Must be finite, "
+            f"{' and '.join(text for _, text in limits)}."
+        )
+
+
+def validate_fraction(name: str, value: float | None) -> None:
+    """Check a power factor or an efficiency: above 0 and at most 1."""
+    validate_range(name, value, above=0.0, maximum=1.0)

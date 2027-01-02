@@ -46,12 +46,15 @@ def _reference_fields(element: Element) -> tuple[str, ...]:
         return ()
     if isinstance(element, Branch):
         return ("from_bus_id", "to_bus_id")
+    if isinstance(element, Generator):
+        return ("bus_id", "unit_transformer_id")
     return ("generator_id",) if isinstance(element, GeneratorCost) else ("bus_id",)
 
 
 def _references(element: Element) -> list[str]:
     """Return the ids of the elements this one refers to."""
-    return [getattr(element, name) for name in _reference_fields(element)]
+    ids = (getattr(element, name) for name in _reference_fields(element))
+    return [id_ for id_ in ids if id_ is not None]
 
 
 #: What to call an element of each field in a message.
@@ -104,7 +107,9 @@ def _changed(
     errors += [
         f"{kind} {old.id}: {name} {changes[name]!r} not in system"
         for name, ids in known_ids.items()
-        if name in changes and changes[name] not in ids
+        if name in changes
+        and changes[name] not in ids
+        and not (name == "unit_transformer_id" and changes[name] is None)
     ]
     try:
         return replace(old, **{name: changes[name] for name in names if name in changes})
@@ -612,14 +617,18 @@ class System:
             generator: Generator to add
 
         Raises:
-            ValueError: If the id already exists, or if bus_id is not
-                found in the system.
+            ValueError: If the id already exists, if bus_id is not
+                found in the system, or if unit_transformer_id is not a
+                branch at that bus.
 
         Example:
             >>> system.add_generator(Generator("G9", bus_id="B2", p_gen=0.5))
         """
         self._check_new_id(generator.id)
         self._check_bus_exists(generator.bus_id)
+        error = _system_checks.unit_transformer_error(generator, {b.id: b for b in self.branches})
+        if error:
+            raise ValueError(error)
         self._set_elements("generators", (*self.generators, generator))
 
     def add_shunt(self, shunt: Shunt) -> None:
@@ -693,7 +702,8 @@ class System:
 
         An element that others refer to can only be removed together with them:
         a bus with its branches, generators, loads and shunts, a generator with
-        its costs. Positions and labels in the diagrams are removed too.
+        its costs, a step-up transformer with the generator whose
+        ``unit_transformer_id`` names it. Positions and labels in the diagrams are removed too.
 
         To take an element out of service instead, use
         ``system.update(id, status=0)``.
@@ -830,6 +840,7 @@ class System:
             "from_bus_id": bus_ids,
             "to_bus_id": bus_ids,
             "generator_id": {gen.id for gen in self.generators},
+            "unit_transformer_id": {branch.id for branch in self.branches},
         }
 
         errors: list[str] = []
@@ -915,7 +926,8 @@ class System:
         """Change the id of one element, and every reference to it.
 
         A bus is referred to by branches, generators, loads and shunts, a
-        generator by its costs, and buses and branches by the diagrams. All of
+        generator by its costs, a step-up transformer by its generator, and buses
+        and branches by the diagrams. All of
         them are updated together, so nothing is left pointing at the old id.
         Other elements keep their ids; :meth:`assign_ids` renumbers all.
 
@@ -984,7 +996,7 @@ class System:
         """Point every reference to an old id at the new one."""
 
         def new(id_: str) -> str:
-            return new_ids.get(id_, id_)
+            return new_ids.get(id_, id_)  # None, an optional reference, stays None
 
         for name in _ELEMENT_FIELDS[1:]:
             self._set_elements(
@@ -1234,6 +1246,9 @@ class System:
         computed fault level comes out too LOW. An understated fault level is
         the dangerous direction — it is the one that reads as safe.
 
+        A generator with a ``short_circuit_current`` stands for a network and
+        is left as it is.
+
         Args:
             xdpp_pu: Sub-transient reactance [pu on the machine's own mbase].
                 Defaults to 0.2, a conventional round figure for synchronous
@@ -1258,7 +1273,10 @@ class System:
                 "reactance makes the machine an infinite source."
             )
 
-        targets = [overwrite or gen.xdpp_pu is None for gen in self.generators]
+        targets = [
+            not gen.is_external_network and (overwrite or gen.xdpp_pu is None)
+            for gen in self.generators
+        ]
         assigned = sum(targets)
         self._set_elements(
             "generators",
@@ -1578,7 +1596,13 @@ class System:
         # what an element refers to is already here when the element comes up.
         known: dict[str, set[str]] = {}
         for element in self.elements():
-            has = set(element.tags).union(*(known.get(id_, ()) for id_ in _references(element)))
+            # A generator is not in the areas that its step-up transformer reaches.
+            at = [
+                i
+                for i in _references(element)
+                if i != getattr(element, "unit_transformer_id", None)
+            ]
+            has = set(element.tags).union(*(known.get(id_, ()) for id_ in at))
             known.setdefault(element.id, has)
             if wanted <= has and (kind is None or isinstance(element, kind)):
                 found.append(element)
