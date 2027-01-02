@@ -11,13 +11,17 @@ from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
 from psforge_grid.models.units import (
+    CurrentKA,
     MachinePu,
     PowerMVA,
+    Ratio,
     ResistanceOhm,
     Seconds,
     SystemPu,
     VoltageKV,
     VoltagePu,
+    validate_fraction,
+    validate_range,
     validate_units,
 )
 
@@ -74,6 +78,22 @@ class Generator:
             None means the source format did not provide this information.
         xneut: Grounding reactance [ohm] (default: None).
             None means the source format did not provide this information.
+        rated_power_factor: Rated power factor cos(phi), above 0 and up to 1
+            (default: None). With Xd'' it gives the impedance correction of
+            IEC 60909.
+        voltage_range: How far the terminal voltage may stay above ``kv`` in
+            continuous operation, as a fraction: 0.05 for +5% (default: None).
+        unit_transformer_id: ``Branch.id`` of the step-up transformer that forms
+            one power station unit with this generator (default: None). It must
+            be connected to the bus of the generator. None means that the
+            generator is not known to be part of a unit.
+        short_circuit_current: Largest initial symmetrical three-phase
+            short-circuit current [kA] that the network behind this generator
+            feeds into its bus (default: None). Set it on a generator that stands
+            for an external network, usually the one at the slack bus. Such a
+            generator has no Xd''; its impedance follows from this current.
+        short_circuit_rx: R/X ratio of the impedance of that network
+            (default: None).
         order: Position among the elements of this type in a System, smallest
             first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
@@ -126,6 +146,11 @@ class Generator:
     model_type: int | None = None
     rneut: ResistanceOhm | None = None
     xneut: ResistanceOhm | None = None
+    rated_power_factor: Ratio | None = None
+    voltage_range: Ratio | None = None
+    unit_transformer_id: str | None = None
+    short_circuit_current: CurrentKA | None = None
+    short_circuit_rx: Ratio | None = None
     order: float | None = None
     name: str | None = None
     tags: Sequence[str] = ()
@@ -136,8 +161,9 @@ class Generator:
 
         Raises:
             ValueError: If id violates the identifier character set, if a
-                number is not possible in its unit, or if
-                status is not 0 or 1.
+                number is not possible in its unit, if
+                status is not 0 or 1, or if a value for short-circuit
+                studies is outside its range.
         """
         validate_id(self.id, "Generator")
         validate_order(self.order)
@@ -147,6 +173,10 @@ class Generator:
             raise ValueError(
                 f"Invalid status: {self.status}. Must be 0 (out-of-service) or 1 (in-service)."
             )
+        validate_fraction("rated_power_factor", self.rated_power_factor)
+        validate_range("voltage_range", self.voltage_range, minimum=0.0)
+        validate_range("short_circuit_rx", self.short_circuit_rx, minimum=0.0)
+        validate_range("short_circuit_current", self.short_circuit_current, above=0.0)
 
     @property
     def is_in_service(self) -> bool:
@@ -160,6 +190,20 @@ class Generator:
             False
         """
         return self.status == 1
+
+    @property
+    def is_external_network(self) -> bool:
+        """Check if this generator stands for a network outside the system.
+
+        Example:
+            >>> from psforge_grid.models import Generator
+            >>> grid = Generator("G1", bus_id="B1", p_gen=0.0, short_circuit_current=38.0)
+            >>> grid.is_external_network
+            True
+            >>> Generator("G2", bus_id="B1", p_gen=1.0, xdpp_pu=0.2).is_external_network
+            False
+        """
+        return self.short_circuit_current is not None
 
     def check_q_limits(self, q_value: float) -> tuple[bool, float]:
         """Check if reactive power is within limits.
@@ -289,6 +333,12 @@ class Generator:
             q_min_str = f"{self.q_min:.2f}" if self.q_min is not None else "-∞"
             q_max_str = f"{self.q_max:.2f}" if self.q_max is not None else "+∞"
             lines.append(f"  Q limits: [{q_min_str}, {q_max_str}] pu")
+
+        if self.short_circuit_current is not None:
+            rx = "" if self.short_circuit_rx is None else f", R/X = {self.short_circuit_rx:g}"
+            lines.append(f"  External network: Ik'' = {self.short_circuit_current:g} kA{rx}")
+        if self.unit_transformer_id is not None:
+            lines.append(f"  Power station unit with transformer {self.unit_transformer_id}")
 
         lines.append(f"  Status: {status_str}")
 
