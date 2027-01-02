@@ -7,13 +7,16 @@ docstrings say what each check is for.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import date
 from typing import TYPE_CHECKING
 
 from psforge_grid.models.identity import ID_PATTERN
 
 if TYPE_CHECKING:
+    from psforge_grid.models.branch import Branch
     from psforge_grid.models.bus import Bus
+    from psforge_grid.models.generator import Generator
     from psforge_grid.models.system import System
 
 CASE_TIME_PATTERN = re.compile(
@@ -77,10 +80,27 @@ def _id_errors(system: System) -> list[str]:
     return errors
 
 
+def unit_transformer_error(generator: Generator, branches: Mapping[str, Branch]) -> str | None:
+    """Say what is wrong with the step-up transformer a generator names, if anything."""
+    id_ = generator.unit_transformer_id
+    if id_ is None:
+        return None
+    if id_ not in branches:
+        return f"Generator {generator.id}: unit_transformer_id {id_!r} not in system"
+    branch = branches[id_]
+    if generator.bus_id not in (branch.from_bus_id, branch.to_bus_id):
+        return (
+            f"Generator {generator.id}: unit_transformer_id {id_!r} is not connected to "
+            f"its bus {generator.bus_id!r}"
+        )
+    return None
+
+
 def _reference_errors(system: System) -> list[str]:
     """Check that every reference names an element of this system."""
     bus_ids = {bus.id for bus in system.buses}
     generator_ids = {gen.id for gen in system.generators}
+    branches = {branch.id: branch for branch in system.branches}
     errors: list[str] = []
 
     def check(owner: str, field: str, target: str, known: set[str]) -> None:
@@ -92,6 +112,9 @@ def _reference_errors(system: System) -> list[str]:
         check(f"Branch {br.id}", "to_bus_id", br.to_bus_id, bus_ids)
     for gen in system.generators:
         check(f"Generator {gen.id}", "bus_id", gen.bus_id, bus_ids)
+        unit_error = unit_transformer_error(gen, branches)
+        if unit_error:
+            errors.append(unit_error)
     for load in system.loads:
         check(f"Load {load.id}", "bus_id", load.bus_id, bus_ids)
     for shunt in system.shunts:
@@ -177,7 +200,9 @@ def completeness_issues(system: System) -> list[Issue]:
         )
 
     in_service = [g for g in system.generators if g.is_in_service]
-    missing = sum(1 for g in in_service if g.get_fault_reactance() is None)
+    missing = sum(
+        1 for g in in_service if g.get_fault_reactance() is None and not g.is_external_network
+    )
     if missing:
         issues.append(
             _issue(

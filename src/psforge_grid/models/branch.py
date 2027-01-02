@@ -106,6 +106,10 @@ class Branch:
         tap_positions: Number of tap positions, evenly spaced from tap_min to
             tap_max and both included, so at least 2 (default: None). See
             :attr:`tap_step`. Filled from ``NTP`` of PSS/E RAW.
+        has_oltc: Whether the transformer has an on-load tap changer
+            (default: None). None means the source format did not provide this
+            information; ``tap_positions`` alone does not say it, because a tap
+            changer that works only without voltage has positions as well.
         order: Position among the elements of this type in a System, smallest
             first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
@@ -161,6 +165,7 @@ class Branch:
     tap_max: Ratio | None = None
     tap_min: Ratio | None = None
     tap_positions: int | None = None
+    has_oltc: bool | None = None
     order: float | None = None
     name: str | None = None
     tags: Sequence[str] = ()

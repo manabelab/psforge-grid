@@ -21,6 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a per-unit value: `p_gen` is on the system MVA base, `xdpp_pu` on the machine
   MVA base. Useful for the column comments of a database table. The values
   themselves are still plain floats, and no field was renamed.
+- **Data that short-circuit standards such as IEC 60909 need.** No parser fills these
+  fields, and only the JSON format stores them:
+  - `Generator`: `rated_power_factor`, `voltage_range` and `unit_transformer_id`, the
+    step-up transformer that forms one power station unit with the generator.
+    `validate()`, `change_id()` and `remove()` know this reference.
+  - `Generator`: `short_circuit_current` and `short_circuit_rx`, for a generator that
+    stands for an external network. It has no Xd'', so `check_data_completeness()` and
+    `assign_default_reactances()` leave it out.
+  - `Load`: `motor_rated_power` and five more `motor_` fields, for a load that is an
+    asynchronous motor. `p_load` and `q_load` stay the power it draws.
+  - `Branch`: `has_oltc`, whether a transformer has an on-load tap changer.
 - **The tap changer of a RAW transformer is read**: the range (`tap_min`, `tap_max`),
   the number of positions (new field `tap_positions`), the bus whose voltage it
   regulates (`reg_control_mode`) and the voltage band (new fields `reg_voltage_min`,
