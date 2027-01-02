@@ -146,7 +146,7 @@ Supports [OpenDSS](https://opendss.epri.com/) `.dss` script files via [opendssdi
 | Generator | `New Generator` |
 | Load / Shunt | `New Load` / `New Capacitor` / `New Reactor` |
 
-**Fault study mode** (`write_fault_study()`): Y-circuit transformer model with Yg-Delta grounding for zero-sequence analysis.
+**Fault study mode** (`write_fault_study()`): generators become voltage sources with their positive-, negative- and zero-sequence impedance, loads are left out, and lines carry zero-sequence data. Both neutrals of a wye-wye transformer are solidly grounded; a delta tertiary or a neutral impedance is not modeled.
 
 **DSSParser** compiles `.dss` files with OpenDSS and extracts data via API.
 

@@ -373,26 +373,23 @@ class DSSWriter(IWriter):
         gen_x0_fallback: str = "xd",
         zero_seq_line_factor: float = 2.0,
     ) -> str:
-        """Convert System to OpenDSS script for fault study (T-method equivalent).
+        """Convert System to OpenDSS script for fault study.
 
         Generates a DSS script optimized for short-circuit analysis:
         - Generators modeled as Vsource (voltage behind impedance)
         - Zero-sequence parameters (R0, X0, B0) included on lines
         - No loads (no-load voltage condition)
-        - Transformers with proper winding connections for zero-sequence
+        - Transformers with their winding connections, which decide the zero-sequence path
 
         The impedance set follows the usual short-circuit study convention:
         - Z1: gen_reactance (default Xd') for positive-sequence
-        - Z2: defaults to Z1 in OpenDSS (not explicitly output)
+        - Z2: X2 for negative-sequence. Without X2, Xd'' is used, and without
+          Xd'' the Z1 reactance. A comment in the script names such generators.
         - Z0: X0 with fallback for zero-sequence
         - Line Z0 = factor * Z1 when explicit Z0 data unavailable
-
-        Note on Z2 (negative-sequence):
-            OpenDSS Vsource supports Z2 via ``Z2=[R2, X2]``, but explicitly
-            setting Z2 degrades 1LG/2LG accuracy. With the default Z2=Z1,
-            the overestimation of Z2 partially compensates for the Y-circuit
-            model's zero-sequence approximation, yielding better overall
-            accuracy (~1.5% for 1LG vs ~10% with explicit Z2).
+        - A wye-wye transformer passes zero-sequence current through its series
+          impedance, with both neutrals solidly grounded. A delta tertiary or a
+          neutral impedance is not in the data, so it is not modeled.
 
         Args:
             system: Power system data to export
@@ -446,26 +443,24 @@ class DSSWriter(IWriter):
 
         if swing_gens:
             gen = swing_gens[0]
-            r1, x1, r0, x0, r2, x2 = self._gen_impedance_ohm(
-                gen, swing_kv, gen_reactance, gen_x0_fallback
-            )
+            lines.extend(self._x2_fallback_note(gen))
+            impedance = self._gen_impedance(gen, swing_kv, gen_reactance, gen_x0_fallback)
             lines.append(
                 f"New Circuit.{sys_name} "
                 f"basekv={swing_kv:.4f} pu=1.0 "
                 f"phases=3 bus1={swing_name} "
                 f"basefreq={freq:.1f} "
-                f"R1={r1:.6f} X1={x1:.6f} R0={r0:.6f} X0={x0:.6f}"
+                f"{impedance}"
             )
             # Additional generators at swing bus
             for g in swing_gens[1:]:
                 gname = self._sanitize_name(g.name or g.id)
-                r1, x1, r0, x0, r2, x2 = self._gen_impedance_ohm(
-                    g, swing_kv, gen_reactance, gen_x0_fallback
-                )
+                lines.extend(self._x2_fallback_note(g))
+                impedance = self._gen_impedance(g, swing_kv, gen_reactance, gen_x0_fallback)
                 lines.append(
                     f"New Vsource.{gname} "
                     f"bus1={swing_name} basekv={swing_kv:.4f} pu=1.0 "
-                    f"R1={r1:.6f} X1={x1:.6f} R0={r0:.6f} X0={x0:.6f}"
+                    f"{impedance}"
                 )
         else:
             lines.append(
@@ -488,13 +483,10 @@ class DSSWriter(IWriter):
                 gen_kv = gen.kv if gen.kv is not None else bus_kv.get(gen.bus_id, 1.0)
                 gname = self._sanitize_name(gen.name or gen.id)
                 bus_name = bus_id_to_name.get(gen.bus_id, self._sanitize_name(gen.bus_id))
-                r1, x1, r0, x0, r2, x2 = self._gen_impedance_ohm(
-                    gen, gen_kv, gen_reactance, gen_x0_fallback
-                )
+                lines.extend(self._x2_fallback_note(gen))
+                impedance = self._gen_impedance(gen, gen_kv, gen_reactance, gen_x0_fallback)
                 lines.append(
-                    f"New Vsource.{gname} "
-                    f"bus1={bus_name} basekv={gen_kv:.4f} pu=1.0 "
-                    f"R1={r1:.6f} X1={x1:.6f} R0={r0:.6f} X0={x0:.6f}"
+                    f"New Vsource.{gname} bus1={bus_name} basekv={gen_kv:.4f} pu=1.0 {impedance}"
                 )
             lines.append("")
 
@@ -510,44 +502,12 @@ class DSSWriter(IWriter):
                 )
             lines.append("")
 
-        # --- Transformers (Y-circuit model for Yg-Yg, standard for others) ---
+        # --- Transformers ---
         xfmrs = [b for b in system.branches if b.is_transformer and b.status == 1]
-        # Track buses that need Yg-Delta grounding transformers for zero-sequence.
-        # Yg-Delta transformers with floating delta are ideal for this:
-        # - Positive-sequence: only magnetizing current flows (Z1 ≈ Zmag >> XHL)
-        # - Zero-sequence: provides grounding path through delta (Z0 = XHL)
-        # Key: Bus.id, Value: list of (xhl_pct, rated_kva, kv)
-        gnd_xfmr_data: dict[str, list[tuple[float, float, float]]] = {}
         if xfmrs:
             lines.append("! === Transformers ===")
             for br in xfmrs:
-                if self._is_yg_yg(br):
-                    lines.extend(
-                        self._branch_to_ycircuit_fault(
-                            br, bus_id_to_name, bus_kv, base_mva, gnd_xfmr_data
-                        )
-                    )
-                else:
-                    lines.extend(self._branch_to_transformer(br, bus_id_to_name, bus_kv, base_mva))
-            lines.append("")
-
-        # --- Yg-Delta grounding transformers ---
-        if gnd_xfmr_data:
-            lines.append("! === Grounding Transformers (Yg-Delta) ===")
-            for bus_id, entries in gnd_xfmr_data.items():
-                bus_name = bus_id_to_name.get(bus_id, self._sanitize_name(bus_id))
-                kv = bus_kv.get(bus_id, 1.0)
-                for idx, (xhl_pct, rated_kva, _kv) in enumerate(entries):
-                    delta_bus = f"{bus_name}_gnd{idx}"
-                    lines.append(
-                        f"New Transformer.Gnd_{bus_name}_{idx} "
-                        f"phases=3 windings=2 "
-                        f"buses=({bus_name}, {delta_bus}) "
-                        f'conns="wye delta" '
-                        f'kvs="{kv:.4f} {kv:.4f}" '
-                        f'kvas="{rated_kva:.2f} {rated_kva:.2f}" '
-                        f"XHL={xhl_pct:.6f} %loadloss=0 %noloadloss=0"
-                    )
+                lines.extend(self._branch_to_transformer(br, bus_id_to_name, bus_kv, base_mva))
             lines.append("")
 
         # --- No loads (fault study uses no-load condition) ---
@@ -604,117 +564,24 @@ class DSSWriter(IWriter):
         Path(filepath).write_text(content, encoding="utf-8")
 
     @staticmethod
-    def _is_yg_yg(br: Branch) -> bool:
-        """Check if a transformer has Yg-Yg (wye-grounded/wye-grounded) connection.
+    def _x2_fallback_note(gen: Generator) -> list[str]:
+        """Return a script comment if X2 is missing, else nothing."""
+        if gen.x2_pu is not None:
+            return []
+        used = "the Z1 reactance" if gen.xdpp_pu is None else "xdpp_pu"
+        return [f"! Generator {gen.id}: x2_pu is missing, Z2 uses {used}"]
 
-        Args:
-            br: Transformer branch
-
-        Returns:
-            True if both windings are wye-grounded
-        """
-        conn = br.winding_connection
-        if conn is None:
-            return False
-        # Parser format: "wye-grounded/wye-grounded"
-        if "/" in conn:
-            parts = conn.split("/")
-        else:
-            return False
-        return all("wye-grounded" in p.lower() for p in parts)
-
-    def _branch_to_ycircuit_fault(
-        self,
-        br: Branch,
-        bus_id_to_name: dict[str, str],
-        bus_kv: dict[str, float],
-        base_mva: float,
-        gnd_xfmr_data: dict[str, list[tuple[float, float, float]]],
-    ) -> list[str]:
-        """Convert a Yg-Yg transformer to Y-circuit model for fault study.
-
-        The Y-circuit model replaces a single Yg-Yg transformer with:
-        1. A near-ideal transformer (XHL~0) connecting from_bus_m to to_bus
-        2. A series reactor between from_bus and from_bus_m with the
-           original transformer impedance (R + jX)
-        3. Yg-Delta grounding transformers at each terminal bus (registered
-           in gnd_xfmr_data for later generation)
-
-        Yg-Delta grounding transformers with floating delta are ideal:
-        - Positive-sequence: only magnetizing current flows (Z1 ≈ Zmag ≈ ∞)
-        - Zero-sequence: provides grounding path through delta (Z0 = XHL)
-
-        Args:
-            br: Transformer branch (must be Yg-Yg)
-            bus_id_to_name: Bus ID to OpenDSS name mapping
-            bus_kv: Bus ID to base kV mapping
-            base_mva: System base MVA
-            gnd_xfmr_data: Accumulator for grounding transformer data.
-                Mutated to register buses needing Yg-Delta transformers.
-
-        Returns:
-            List of OpenDSS command strings
-        """
-        result_lines: list[str] = []
-
-        kv_from = br.nomv_from if br.nomv_from is not None else bus_kv.get(br.from_bus_id, 1.0)
-        kv_to = br.nomv_to if br.nomv_to is not None else bus_kv.get(br.to_bus_id, 1.0)
-        rated_mva = br.sbase_mva if br.sbase_mva is not None else base_mva
-        rated_kva = rated_mva * 1000.0
-
-        # Impedance: convert from system p.u. to transformer-base percent
-        xhl_pct = br.x_pu * (rated_mva / base_mva) * 100.0
-
-        # Convert impedance to ohms on from-bus base for the series reactor
-        z_base_from = kv_from**2 / base_mva
-        r_ohm = br.r_pu * z_base_from
-        x_ohm = br.x_pu * z_base_from
-
-        br_name = self._branch_name(br)
-        from_name = bus_id_to_name.get(br.from_bus_id, self._sanitize_name(br.from_bus_id))
-        to_name = bus_id_to_name.get(br.to_bus_id, self._sanitize_name(br.to_bus_id))
-        from_mid = f"{from_name}_m"
-
-        # 1a. Near-ideal transformer: from_mid → to_bus
-        result_lines.append(
-            f"New Transformer.{br_name} "
-            f"phases=3 windings=2 "
-            f"buses=({from_mid}, {to_name}) "
-            f'conns="wye wye" '
-            f'kvs="{kv_from:.4f} {kv_to:.4f}" '
-            f'kvas="{rated_kva:.2f} {rated_kva:.2f}" '
-            f"XHL=0.000100 %loadloss=0 %noloadloss=0"
-        )
-
-        # 1b. Series reactor: from_bus → from_mid (carries original R+jX)
-        result_lines.append(
-            f"New Reactor.Rser_{br_name} "
-            f"bus1={from_name} bus2={from_mid} phases=3 "
-            f"Z1=[{r_ohm:.6f}, {x_ohm:.6f}] Z0=[0, 0.000001]"
-        )
-
-        # 2. Register grounding transformers at both terminal buses
-        for bus_id in (br.from_bus_id, br.to_bus_id):
-            kv = bus_kv.get(bus_id, 1.0)
-            gnd_xfmr_data.setdefault(bus_id, []).append((xhl_pct, rated_kva, kv))
-
-        return result_lines
-
-    def _gen_impedance_ohm(
+    def _gen_impedance(
         self,
         gen: Generator,
         bus_kv: float,
         gen_reactance: str,
         gen_x0_fallback: str,
-    ) -> tuple[float, float, float, float, float, float]:
-        """Convert generator reactances to (R1, X1, R0, X0, R2, X2) in ohms.
+    ) -> str:
+        """Return the sequence impedances of a generator as Vsource properties.
 
         Uses machine base MVA for impedance conversion:
             Z_ohm = Z_pu_mbase * kV^2 / mbase
-
-        Note: R2/X2 are computed but not currently used in the DSS output.
-        OpenDSS defaults Z2=Z1, which gives better 1LG accuracy due to
-        error compensation with the Y-circuit transformer model.
 
         Args:
             gen: Generator data
@@ -723,7 +590,7 @@ class DSSWriter(IWriter):
             gen_x0_fallback: Fallback for X0 ("xd", "xdp", "xdpp")
 
         Returns:
-            (R1, X1, R0, X0, R2, X2) in ohms
+            ``Z1=[R1, X1] Z2=[R2, X2] Z0=[R0, X0]`` in ohms
         """
         z_base = bus_kv**2 / gen.mbase  # ohm per p.u. on machine base
 
@@ -732,25 +599,20 @@ class DSSWriter(IWriter):
         ra = gen.get_armature_resistance()
         r1_pu = ra if ra is not None else 0.0
 
+        # Z2: negative-sequence. The data has no R2, so the armature resistance is used.
+        x2_pu = gen.x2_pu
+        if x2_pu is None:
+            x2_pu = gen.xdpp_pu if gen.xdpp_pu is not None else x1_pu
+
         # Z0: zero-sequence (X0 with fallback)
         x0_pu = gen.x0_pu
         if x0_pu is None:
             x0_pu = gen.get_fault_reactance(gen_x0_fallback) or x1_pu
-        r0_pu = 0.0
-
-        # Z2: negative-sequence (X2, or Xd'' as approximation)
-        x2_pu = gen.x2_pu
-        if x2_pu is None:
-            x2_pu = gen.xdpp_pu or x1_pu
-        r2_pu = r1_pu
 
         return (
-            r1_pu * z_base,
-            x1_pu * z_base,
-            r0_pu * z_base,
-            x0_pu * z_base,
-            r2_pu * z_base,
-            x2_pu * z_base,
+            f"Z1=[{r1_pu * z_base:.6f}, {x1_pu * z_base:.6f}] "
+            f"Z2=[{r1_pu * z_base:.6f}, {x2_pu * z_base:.6f}] "
+            f"Z0=[0.000000, {x0_pu * z_base:.6f}]"
         )
 
     def _branch_to_line_fault(
