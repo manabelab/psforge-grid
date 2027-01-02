@@ -117,6 +117,8 @@ class Generator:
 
 A unit in the name is optional there. Do not rename existing fields (`r_pu`, `base_kv`): that breaks the calculation packages and the JSON format. Do not add a unit to the name of a new field.
 
+**Units of results**: `models/units.py` also has the common units that only results need (`PowerMW`, `CurrentKA`, `AngleDeg`, `Percent`, ...). A unit that only one calculation package would use belongs in that package, as an `Annotated[float, Unit(...)]` of its own; `field_units()` and `validate_result_tables()` accept it.
+
 **Results, CLI and other output**: put the unit in the name. The reader of a table or a JSON file does not see the type.
 
 ```python

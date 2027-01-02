@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the record of one calculation, and `validate_result_tables()`, which checks
   that rows refer to elements of the system, state their units and can be stored.
   The result fields themselves stay in the packages that calculate.
+- Unit types for results: `PowerMW`, `PowerMvar`, `CurrentKA`, `AngleDeg`,
+  `Percent` and `Milliseconds` in `psforge_grid.models.units`.
 - `field_units(Generator)` — the unit of every numeric element field, and the base
   of a per-unit value: `p_gen` is on the system MVA base, `xdpp_pu` on the machine
   MVA base. Useful for the column comments of a database table. The values
