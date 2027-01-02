@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - Unreleased
+
 ### Added
 
 - **Shared rules for calculation results stored as rows**: `RunRow`, the base class
@@ -29,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **psforge-grid 0.11.0 and older skip an element that has a field added in this
+  version**, with a `ParseWarning`. In a psforge JSON file written from a RAW case, a
+  transformer with `tap_positions` is then missing from the system. Update every
+  program that reads such a file before you write it with this version. The format
+  version is still 2.0, and files of older versions are read as before.
+- New optional fields of `Branch`, `Generator` and `Load` stand between the older ones.
+  Code that passes optional fields by position has to pass them by name.
 - **An element refuses a value that is impossible in its unit**: NaN, text such as
   `"0.5"`, and a negative voltage, MVA rating or time constant. They were stored
   without a word. Zero, infinity and None are still accepted. A mix-up of units
