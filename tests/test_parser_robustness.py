@@ -466,37 +466,41 @@ class TestUnsupportedRawContentWarns:
         assert [str(w.message) for w in caught] == [f"t.raw: {message}"]
         return system, message
 
-    @pytest.mark.parametrize(("field", "code"), [(4, "CW"), (5, "CZ")])
-    def test_unit_codes(self, tmp_path: Path, field: int, code: str) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, field, "2")
-        self._set(lines, first + 4, field, "2")
-        system, message = self._read(tmp_path, lines)
-        assert f"2 transformer(s), first at line {first + 1}, have {code} other than 1" in message
-        assert len(system.branches) == 20
+    @pytest.mark.parametrize(
+        ("block", "values", "text"),
+        [
+            ("LOAD", {7: "25.0"}, "constant-current or constant-admittance part"),
+            ("LOAD", {10: "-3.0"}, "constant-current or constant-admittance part"),
+            ("GENERATOR", {7: "5"}, "control the voltage of another bus (IREG)"),
+            ("BRANCH", {12: "0.02"}, "shunt at a line end (GI, BI, GJ, BJ)"),
+        ],
+    )
+    def test_ignored_fields(
+        self, tmp_path: Path, block: str, values: dict[int, str], text: str
+    ) -> None:
+        lines, _ = self._ieee14()
+        first = next(i for i, x in enumerate(lines) if f"BEGIN {block} DATA" in x) + 1
+        for index in (first, first + 1):
+            for field, value in values.items():
+                self._set(lines, index, field, value)
+        message = self._read(tmp_path, lines)[1]
+        assert message.startswith(f"{block} DATA: 2 record(s), first at line {first + 1}, ")
+        assert text in message
 
-    def test_magnetizing_code_matters_only_with_magnetizing_data(self, tmp_path: Path) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, 6, "2")
-        system = System.from_raw(_write(tmp_path, "zero.raw", "\n".join(lines) + "\n"))
+    def test_distributed_generation_at_a_load(self, tmp_path: Path) -> None:
+        lines, _ = self._ieee14()
+        first = next(i for i, x in enumerate(lines) if "BEGIN LOAD DATA" in x) + 1
+        lines[first] += ",5.0,0.0,1"
+        assert "distributed generation (DGENP, DGENQ)" in self._read(tmp_path, lines)[1]
+
+    def test_values_that_mean_nothing_is_there_do_not_warn(self, tmp_path: Path) -> None:
+        lines, _ = self._ieee14()
+        first = next(i for i, x in enumerate(lines) if "BEGIN GENERATOR DATA" in x) + 1
+        self._set(lines, first, 7, lines[first].split(",")[0].strip())  # its own bus
+        self._set(lines, first + 1, 10, "0.25")  # machine impedance: stated by most files
+        system = System.from_raw(_write(tmp_path, "t.raw", "\n".join(lines) + "\n"))
         assert system.parse_report is not None
         assert system.parse_report.is_clean
-        self._set(lines, first, 7, "1000.0")
-        assert "CM other than 1" in self._read(tmp_path, lines)[1]
-
-    def test_three_winding_transformer(self, tmp_path: Path) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, 2, "8")
-        lines.insert(first + 4, " 1.0,0.0,0.0")
-        system, message = self._read(tmp_path, lines)
-        assert "1 transformer(s)" in message
-        assert "third winding is absent" in message
-        assert len(system.branches) == 20
-
-    def test_switched_shunts_in_a_real_file(self) -> None:
-        with pytest.warns(ParseWarning, match="SWITCHED SHUNT DATA: not supported; 153 line"):
-            system = System.from_raw(FIXTURES / "ACTIVSg2000.raw")
-        assert len(system.shunts) == 4
 
     def test_switching_devices_are_not_read_as_transformers(self, tmp_path: Path) -> None:
         lines, first = self._ieee14()
@@ -512,8 +516,59 @@ class TestUnsupportedRawContentWarns:
         assert len(system.branches) == 20
 
     def test_warning_reaches_validation_and_llm_context(self, tmp_path: Path) -> None:
-        lines, first = self._ieee14()
-        self._set(lines, first, 5, "2")
+        lines, _ = self._ieee14()
+        first = next(i for i, x in enumerate(lines) if "BEGIN LOAD DATA" in x) + 1
+        self._set(lines, first, 7, "25.0")
         system, message = self._read(tmp_path, lines)
         assert {"level": "warning", "message": message} in system.validate_detailed()
         assert f"### Source File Warnings:\n- {message}" in system.to_llm_context()
+
+
+class TestSwitchedShunts:
+    @staticmethod
+    def _read(tmp_path: Path, *records: str) -> System:
+        text = (FIXTURES / "ieee14.raw").read_text()
+        block = "\n".join(
+            [
+                "0 / END OF TRANSFORMER DATA, BEGIN SWITCHED SHUNT DATA",
+                *records,
+                "0 / END OF SWITCHED SHUNT DATA",
+            ]
+        )
+        assert text.count("0 / END OF TRANSFORMER DATA") == 1
+        text = text.replace("0 / END OF TRANSFORMER DATA", block)
+        return System.from_raw(_write(tmp_path, "t.raw", text))
+
+    def test_read_as_a_shunt_fixed_at_binit(self, tmp_path: Path) -> None:
+        record = " 4,2,0,1,1.05,0.95, 0,100.0,'   ', -12.5, 2,-25.0, 1, 30.0"
+        with pytest.warns(ParseWarning, match=r"1 record\(s\).*switch by themselves"):
+            system = self._read(tmp_path, record)
+        fixed, switched = system.shunts  # ieee14 has one fixed shunt, at bus 9
+        assert fixed.bus_id == "B9"
+        assert (switched.id, switched.order, switched.bus_id) == ("SH2", 2.0, "B4")
+        assert switched.b_pu == pytest.approx(-0.125)  # Mvar at 1.0 pu on 100 MVA
+        assert switched.g_pu == 0.0
+        assert switched.num_steps == 3
+        assert switched.shunt_id is None
+        assert system.find_by_tags("type:switched_shunt") == [switched]
+
+    def test_a_locked_or_open_shunt(self, tmp_path: Path) -> None:
+        system = self._read(
+            tmp_path,
+            " 4,0,0,1,1.05,0.95, 0,100.0,'', 10.0, 1, 10.0",
+            " 5,0,0,0,1.05,0.95, 0,100.0,'', 20.0, 1, 20.0",
+        )
+        assert [s.is_in_service for s in system.shunts] == [True, True, False]
+        assert system.parse_report is not None
+        assert system.parse_report.is_clean  # locked at BINIT: nothing is lost
+
+    def test_a_record_without_binit_is_skipped(self, tmp_path: Path) -> None:
+        with pytest.warns(ParseWarning, match="missing required field BINIT"):
+            assert len(self._read(tmp_path, " 4,2,0,1,1.05,0.95").shunts) == 1
+
+    def test_raw_round_trip_keeps_shunts_of_one_bus_apart(self, tmp_path: Path) -> None:
+        system = self._read(tmp_path, " 9,0,0,1,1.05,0.95, 0,100.0,'', 10.0, 1, 10.0")
+        system.to_raw(tmp_path / "out.raw")
+        again = System.from_raw(tmp_path / "out.raw")
+        assert [(s.bus_id, s.shunt_id) for s in again.shunts] == [("B9", "1"), ("B9", "2")]
+        assert [s.b_pu for s in again.shunts] == pytest.approx([s.b_pu for s in system.shunts])

@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import SystemPu, VoltageKV, validate_units
 
 
 @dataclass(frozen=True)
@@ -69,11 +70,11 @@ class Shunt:
 
     id: str
     bus_id: str
-    g_pu: float = 0.0
-    b_pu: float = 0.0
+    g_pu: SystemPu = 0.0
+    b_pu: SystemPu = 0.0
     status: int = 1
     shunt_id: str | None = None
-    kv: float | None = None
+    kv: VoltageKV | None = None
     connection: str | None = None
     num_steps: int | None = None
     order: float | None = None
@@ -85,11 +86,13 @@ class Shunt:
         """Validate shunt data after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, or if
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, or if
                 status is not 0 or 1.
         """
         validate_id(self.id, "Shunt")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(

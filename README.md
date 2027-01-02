@@ -87,11 +87,12 @@ The parser supports **core power flow data** for AC power flow analysis:
 | Bus Data | Yes | Yes | All bus types (PQ, PV, Slack, Isolated) |
 | Load Data | Yes | Yes | Constant power loads |
 | Fixed Shunt Data | Yes | Yes | Capacitors and reactors |
+| Switched Shunt Data | Yes | Yes | Fixed at `BINIT`, the saved value; automatic switching is not modelled |
 | Generator Data | Yes | Yes | P, Q, voltage setpoint, Q limits |
 | Branch Data | Yes | Yes | Transmission lines |
-| Transformer Data | Yes | Yes | Two-winding, magnetizing admittance, `is_xfmr` flag |
+| Transformer Data | Yes | Yes | Two-winding; three-winding as three branches and an added star-point bus; all unit codes (`CW`, `CZ`, `CM`), magnetizing admittance, `is_xfmr` flag; tap range, number of positions and voltage band of a tap changer that regulates the voltage of one of its own buses |
 
-**Not yet supported:** Area/Zone/Owner Data, DC lines, FACTS, Switched Shunts, Three-winding Transformers, transformer unit codes other than `CW=CZ=CM=1`. Where these affect the network, the parser issues a `ParseWarning` and lists it in `System.parse_report.warnings`.
+**Not yet supported:** Area/Zone/Owner Data, DC lines, FACTS, voltage-dependent loads, distributed generation at loads, remote voltage control and machine impedance of generators, transformers that regulate the voltage of another bus or a power flow, shunts at line ends. Where these affect the network, the parser issues a `ParseWarning` and lists it in `System.parse_report.warnings`. The exception is the machine impedance (`ZR`, `ZX`): most files state one and a power flow does not use it, so there is no warning.
 
 **Test data sources** (terms for each are recorded in [`tests/fixtures/NOTICE.md`](tests/fixtures/NOTICE.md)):
 - New England 39-bus (v34): [NatLabRockies/ParaEMT_public](https://github.com/NatLabRockies/ParaEMT_public) — BSD 3-Clause, written by PSS/E 34.8 itself
@@ -145,7 +146,7 @@ Supports [OpenDSS](https://opendss.epri.com/) `.dss` script files via [opendssdi
 | Generator | `New Generator` |
 | Load / Shunt | `New Load` / `New Capacitor` / `New Reactor` |
 
-**Fault study mode** (`write_fault_study()`): Y-circuit transformer model with Yg-Delta grounding for zero-sequence analysis.
+**Fault study mode** (`write_fault_study()`): generators become voltage sources with their positive-, negative- and zero-sequence impedance, loads are left out, and lines carry zero-sequence data. Both neutrals of a wye-wye transformer are solidly grounded; a delta tertiary or a neutral impedance is not modeled.
 
 **DSSParser** compiles `.dss` files with OpenDSS and extracts data via API.
 
@@ -160,7 +161,7 @@ Human/LLM-friendly native format with explicit metadata, distinct from pglib-uc 
 
 - **Extension**: `.psfg.json`
 - **Metadata**: `"format": "psforge-grid"`, `"version": "2.0"` (1.x files are read and migrated on load)
-- **Field names**: snake_case with unit suffixes (`_pu`, `_mw`, `_kv`)
+- **Field names**: the same as in Python, e.g. `r_pu`, `p_gen`. Not every name has its unit; [`field_units()`](#units) lists them
 - **Compact output**: `None` fields omitted by default
 
 ```python
@@ -229,13 +230,55 @@ To find elements by tag, use `system.find_by_tags("area:kansai", "kv:500")`, or 
 
 psforge-grid checks only what is wrong in any system. What one kind of analysis needs belongs to the package that runs it: psforge-flow checks for a slack bus, and psforge-fault does not need one. Each of those packages has a `validate_system=False` setting that turns its call to `System.validate()` off. With any other tool, call `validate()` yourself before you calculate.
 
+### Units
+
+Values are plain floats. `field_units()` tells what they mean, including the base of a per-unit value:
+
+```python
+from psforge_grid import Generator, field_units
+
+for name, unit in field_units(Generator).items():
+    print(name, unit.symbol, unit.base)
+# p_gen pu system MVA
+# ...
+# mbase MVA None
+# xd_pu pu machine MVA
+```
+
+An element refuses a value that is impossible in its unit, such as NaN, text or a negative voltage. It cannot notice 100 MW given as `p_gen=100`, which is a possible per-unit value.
+
+### Results as Rows
+
+Results of a calculation belong to the package that makes them. psforge-grid has the rules by which they can be stored and joined to the system, whichever package they come from:
+
+- A result is a dict from table name to rows: `<analysis>_run` with one `RunRow` (case, time, settings, versions, convergence), and tables such as `<analysis>_bus`.
+- A row is a frozen dataclass of strings, finite numbers, booleans and `None`.
+- `bus_id`, `branch_id`, `generator_id`, `load_id` and `shunt_id` are ids of elements in the system.
+- A `float` field has a unit type such as `SystemPu`, and its name ends with the unit. `psforge_grid.models.units` has the common ones, including `PowerMW`, `PowerMvar`, `CurrentKA`, `AngleDeg`, `Percent` and `Milliseconds`; define your own with `Annotated[float, Unit(...)]`.
+
+```python
+from dataclasses import dataclass
+
+from psforge_grid import Bus, RunRow, System, validate_result_tables
+from psforge_grid.models.units import VoltagePu
+
+@dataclass(frozen=True)
+class MyBusRow:
+    bus_id: str
+    v_magnitude_pu: VoltagePu
+
+system = System(buses=[Bus("B1", bus_type=3)])
+run = RunRow(converged=True, package="my-solver", package_version="1.0", grid_version="0.12.0")
+validate_result_tables({"my_run": [run], "my_bus": [MyBusRow("B1", 1.02)]}, system)  # []
+```
+
 ## LLM Affinity Design
 
 > **"Pickaxe in the Gold Rush"** - psforge is designed for seamless LLM integration.
 
 | Feature | Description |
 |---------|-------------|
-| **Explicit Units** | Field names include units (`voltage_pu`, `power_mw`) |
+| **Explicit Units** | [`field_units()`](#units) gives the unit and base of the element fields |
 | **Semantic Status** | Enum-based status annotations (`VoltageStatus.LOW`) |
 | **Self-Documenting** | Rich docstrings explaining physical meaning |
 | **to_description()** | Human/LLM-readable output methods |

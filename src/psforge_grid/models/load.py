@@ -10,6 +10,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import (
+    PowerMW,
+    Ratio,
+    SystemPu,
+    VoltageKV,
+    validate_fraction,
+    validate_range,
+    validate_units,
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,19 @@ class Load:
         model_type: Load model type (default: None).
             OpenDSS convention: 1=constant PQ, 2=constant Z, 5=ZIP, etc.
             None means the source format did not provide this information.
+        motor_rated_power: Rated mechanical power [MW] if the load is an
+            asynchronous motor (default: None). The ``motor_`` fields describe what
+            the motor feeds into a short circuit; ``p_load`` and ``q_load`` stay
+            the power it draws. None means that the load is not known to be a
+            motor. The rated voltage is ``kv``.
+        motor_rated_power_factor: Rated power factor, above 0 and up to 1
+            (default: None).
+        motor_efficiency: Rated efficiency, above 0 and up to 1 (default: None).
+        motor_start_current: Locked-rotor current as a multiple of the rated
+            current, e.g. 5.0 (default: None).
+        motor_pole_pairs: Number of pole pairs (default: None).
+        motor_rx: R/X ratio of the motor impedance with locked rotor
+            (default: None).
         order: Position among the elements of this type in a System, smallest
             first; None (default) comes last. Parsers assign the
             position within the source file (1.0, 2.0, ...).
@@ -67,13 +89,19 @@ class Load:
 
     id: str
     bus_id: str
-    p_load: float
-    q_load: float = 0.0
+    p_load: SystemPu
+    q_load: SystemPu = 0.0
     status: int = 1
     load_id: str | None = None
-    kv: float | None = None
+    kv: VoltageKV | None = None
     connection: str | None = None
     model_type: int | None = None
+    motor_rated_power: PowerMW | None = None
+    motor_rated_power_factor: Ratio | None = None
+    motor_efficiency: Ratio | None = None
+    motor_start_current: Ratio | None = None
+    motor_pole_pairs: int | None = None
+    motor_rx: Ratio | None = None
     order: float | None = None
     name: str | None = None
     tags: Sequence[str] = ()
@@ -83,15 +111,27 @@ class Load:
         """Validate load data after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, or if
-                status is not 0 or 1.
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, if
+                status is not 0 or 1, or if a motor value is outside its range.
         """
         validate_id(self.id, "Load")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         if self.status not in [0, 1]:
             raise ValueError(
                 f"Invalid status: {self.status}. Must be 0 (out-of-service) or 1 (in-service)."
+            )
+        validate_range("motor_rated_power", self.motor_rated_power, above=0.0)
+        validate_fraction("motor_rated_power_factor", self.motor_rated_power_factor)
+        validate_fraction("motor_efficiency", self.motor_efficiency)
+        validate_range("motor_start_current", self.motor_start_current, above=0.0)
+        validate_range("motor_rx", self.motor_rx, minimum=0.0)
+        pairs = self.motor_pole_pairs
+        if pairs is not None and (type(pairs) is not int or pairs < 1):
+            raise ValueError(
+                f"Invalid motor_pole_pairs: {pairs!r}. Must be a whole number of at least 1."
             )
 
     @property
@@ -106,6 +146,19 @@ class Load:
             False
         """
         return self.status == 1
+
+    @property
+    def is_motor(self) -> bool:
+        """Check if this load is known to be an asynchronous motor.
+
+        Example:
+            >>> from psforge_grid.models import Load
+            >>> Load("LD1", bus_id="B2", p_load=0.05, motor_rated_power=5.0).is_motor
+            True
+            >>> Load("LD1", bus_id="B2", p_load=0.05).is_motor
+            False
+        """
+        return self.motor_rated_power is not None
 
     @property
     def apparent_power(self) -> float:
@@ -163,8 +216,10 @@ class Load:
             f"  Demand: P = {self.p_load:.4f} pu, Q = {self.q_load:.4f} pu",
             f"  Apparent power: {self.apparent_power:.4f} pu",
             f"  Power factor: {self.power_factor:.2f}",
-            f"  Status: {status_str}",
         ]
+        if self.motor_rated_power is not None:
+            lines.append(f"  Asynchronous motor: {self.motor_rated_power:g} MW rated")
+        lines.append(f"  Status: {status_str}")
 
         if self.tags:
             lines.append(f"  Tags: {', '.join(self.tags)}")

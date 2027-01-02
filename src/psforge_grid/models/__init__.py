@@ -32,9 +32,11 @@ from psforge_grid.models.generator import Generator
 from psforge_grid.models.generator_cost import GeneratorCost
 from psforge_grid.models.limits import LimitsConfig
 from psforge_grid.models.load import Load
+from psforge_grid.models.result_tables import RunRow, validate_result_tables
 from psforge_grid.models.scenario import Modification, ScenarioDefinition, ScenarioSet
 from psforge_grid.models.shunt import Shunt
 from psforge_grid.models.system import System
+from psforge_grid.models.units import Unit, field_units
 
 __all__ = [
     # Data classes
@@ -53,6 +55,12 @@ __all__ = [
     "ScenarioSet",
     "Shunt",
     "System",
+    # Units
+    "Unit",
+    "field_units",
+    # Rows of calculation results
+    "RunRow",
+    "validate_result_tables",
     # Enums
     "BusType",
     "ConvergenceStatus",

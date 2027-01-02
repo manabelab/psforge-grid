@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from psforge_grid.models.identity import freeze_sequence, validate_id, validate_order
+from psforge_grid.models.units import CostUSD, validate_units
 
 
 @dataclass(frozen=True)
@@ -64,8 +65,8 @@ class GeneratorCost:
     id: str
     generator_id: str
     model: int
-    startup: float = 0.0
-    shutdown: float = 0.0
+    startup: CostUSD = 0.0
+    shutdown: CostUSD = 0.0
     coefficients: Sequence[float] = ()
     order: float | None = None
     name: str | None = None
@@ -76,11 +77,13 @@ class GeneratorCost:
         """Validate cost model type after initialization.
 
         Raises:
-            ValueError: If id violates the identifier character set, or if
+            ValueError: If id violates the identifier character set, if a
+                number is not possible in its unit, or if
                 model is not 1 or 2.
         """
         validate_id(self.id, "GeneratorCost")
         validate_order(self.order)
+        validate_units(self)
         freeze_sequence(self, "tags")
         freeze_sequence(self, "coefficients")
         if self.model not in [1, 2]:
