@@ -60,6 +60,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The RAW writer gives shunts without a `shunt_id` different identifiers at one bus.
   All of them used to be written as `'1'`.
 
+### Fixed
+
+- **The OpenDSS fault study export writes the negative-sequence impedance of
+  generators** (#50). `to_fault_study_string()` and `write_fault_study()` read `x2_pu`
+  and dropped it, so OpenDSS used Z2 = Z1. Currents of unbalanced faults change for
+  every machine whose X2 differs from the reactance used for Z1. Without `x2_pu`, a
+  comment in the script says what was used instead. The reason given in 0.5.0, that
+  leaving Z2 out is more accurate, does not hold.
+- **The same export no longer adds a zero-sequence path to ground at both ends of a
+  transformer** whose `winding_connection` is `"wye-grounded/wye-grounded"`. The
+  currents of ground faults behind such a transformer were too high: by 15% (single
+  line-to-ground) and 56% (double) in a case with a closed-form solution. It is now
+  exported like `"wye-wye"`, which matches that solution.
+
 ## [0.11.0] - 2027-01-01
 
 ### Changed (BREAKING)

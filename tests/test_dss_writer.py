@@ -384,6 +384,154 @@ class TestDSSCompilation:
 
 
 # ============================================================================
+# Fault study export, compared with closed-form fault currents
+# ============================================================================
+
+_FAULT_SCRIPT = """
+import json, sys
+import opendssdirect as dss
+
+commands, faults = json.load(sys.stdin)
+currents = {}
+for name, fault in faults.items():
+    for command in [*commands, fault, "Solve"]:
+        dss.Text.Command(command)
+        if dss.Error.Description():
+            sys.exit(command + ": " + dss.Error.Description())
+    dss.Circuit.SetActiveElement("Fault.F")
+    re_im = dss.CktElement.Currents()
+    phases = dss.CktElement.NumPhases()
+    # Current into the fault, summed over the faulted phases (one phase for 3LS)
+    used = 1 if name == "3LS" else phases
+    currents[name] = abs(sum(complex(re_im[2 * i], re_im[2 * i + 1]) for i in range(used)))
+print(json.dumps(currents))
+"""
+
+
+def _opendss_fault_currents(script: str, bus: str) -> dict[str, float]:
+    """Return the OpenDSS current [A] of 3LS, 1LG and 2LG (3 * I0) at a bus."""
+    commands = [line for line in script.splitlines() if line.strip() and line[0] != "!"]
+    faults = {
+        "3LS": f"New Fault.F bus1={bus}.1.2.3 phases=3 r=1e-6",
+        "1LG": f"New Fault.F bus1={bus}.1 phases=1 r=1e-6",
+        "2LG": f"New Fault.F bus1={bus}.2.3 bus2={bus}.0.0 phases=2 r=1e-6",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", _FAULT_SCRIPT],
+        input=json.dumps([commands, faults]),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _closed_form(x1: float, x2: float, x0: float, base_kv: float) -> dict[str, float]:
+    """Return the same currents [A] from sequence reactances [p.u. on 100 MVA]."""
+    base_a = 100.0 / (math.sqrt(3) * base_kv) * 1000.0
+    return {
+        "3LS": base_a / x1,
+        "1LG": 3 * base_a / (x1 + x2 + x0),
+        "2LG": 3 * base_a * x2 / (x1 * x2 + x1 * x0 + x2 * x0),
+    }
+
+
+def _machine(id: str = "G1", bus_id: str = "B1", **fields: float | None) -> Generator:
+    data: dict[str, float | None] = {"xdp_pu": 0.3, "xdpp_pu": 0.25, "x2_pu": 0.2, "x0_pu": 0.05}
+    return Generator(id, bus_id=bus_id, p_gen=0.0, mbase=100.0, **(data | fields))
+
+
+class TestFaultStudyCurrents:
+    """OpenDSS, given the exported script, finds the closed-form currents."""
+
+    BUS = Bus("B1", bus_type=3, base_kv=20.0)
+
+    def test_fault_at_machine_terminal(self):
+        system = System(base_mva=100.0, buses=[self.BUS], generators=[_machine()])
+        currents = _opendss_fault_currents(DSSWriter().to_fault_study_string(system), "B1")
+
+        assert currents["1LG"] == pytest.approx(15746, abs=1)
+        assert currents == pytest.approx(_closed_form(0.3, 0.2, 0.05, 20.0), rel=1e-4)
+
+    def test_every_machine_has_its_own_x2(self):
+        """The circuit source, a second machine at its bus, and one elsewhere."""
+        system = System(
+            base_mva=100.0,
+            buses=[self.BUS, Bus("B2", bus_type=2, base_kv=20.0)],
+            branches=[Branch("BR1", "B1", "B2", r_pu=0.0, x_pu=1e-6)],
+            generators=[
+                _machine("G1", x2_pu=0.2),
+                _machine("G2", x2_pu=0.4),
+                _machine("G3", bus_id="B2", x2_pu=0.6),
+            ],
+        )
+        currents = _opendss_fault_currents(DSSWriter().to_fault_study_string(system), "B2")
+
+        x2 = 1 / (1 / 0.2 + 1 / 0.4 + 1 / 0.6)
+        assert currents == pytest.approx(_closed_form(0.1, x2, 0.05 / 3, 20.0), rel=1e-4)
+
+    @pytest.mark.parametrize(
+        ("connection", "x0"),
+        [
+            ("wye-wye", 0.05 + 0.1),
+            ("wye-grounded/wye-grounded", 0.05 + 0.1),
+            ("delta-wye", 0.1),
+        ],
+    )
+    def test_fault_behind_transformer(self, connection: str, x0: float):
+        system = System(
+            base_mva=100.0,
+            buses=[self.BUS, Bus("B2", bus_type=1, base_kv=154.0)],
+            branches=[
+                Branch(
+                    "T1",
+                    "B1",
+                    "B2",
+                    r_pu=0.0,
+                    x_pu=0.1,
+                    is_xfmr=True,
+                    winding_connection=connection,
+                    nomv_from=20.0,
+                    nomv_to=154.0,
+                    sbase_mva=100.0,
+                )
+            ],
+            generators=[_machine()],
+        )
+        currents = _opendss_fault_currents(DSSWriter().to_fault_study_string(system), "B2")
+
+        assert currents == pytest.approx(_closed_form(0.4, 0.3, x0, 154.0), rel=1e-4)
+
+
+class TestFaultStudyMissingX2:
+    """The script says which value stands in for a missing X2."""
+
+    @pytest.mark.parametrize(
+        ("xdpp", "x2_ohm", "used"),
+        [(0.25, "1.000000", "xdpp_pu"), (None, "1.200000", "the Z1 reactance")],
+    )
+    def test_fallback_is_used_and_stated(self, xdpp: float | None, x2_ohm: str, used: str):
+        system = System(
+            base_mva=100.0,
+            buses=[Bus("B1", bus_type=3, base_kv=20.0)],
+            generators=[_machine(x2_pu=None, xdpp_pu=xdpp)],
+        )
+        script = DSSWriter().to_fault_study_string(system)
+
+        assert f"Z2=[0.000000, {x2_ohm}]" in script
+        assert f"! Generator G1: x2_pu is missing, Z2 uses {used}" in script
+
+    def test_no_comment_when_x2_is_given(self):
+        system = System(
+            base_mva=100.0,
+            buses=[Bus("B1", bus_type=3, base_kv=20.0)],
+            generators=[_machine()],
+        )
+        assert "x2_pu is missing" not in DSSWriter().to_fault_study_string(system)
+
+
+# ============================================================================
 # Round-trip tests (System → .dss → DSSParser → System)
 # ============================================================================
 
