@@ -51,6 +51,15 @@ Seconds = Annotated[float, Unit("s", minimum=0.0)]
 Ratio = Annotated[float, Unit("1")]
 CostUSD = Annotated[float, Unit("$")]
 
+# Units of calculation results. No element uses them; they are here so that the
+# packages that calculate do not each define their own.
+PowerMW = Annotated[float, Unit("MW")]
+PowerMvar = Annotated[float, Unit("Mvar")]
+CurrentKA = Annotated[float, Unit("kA", minimum=0.0)]
+AngleDeg = Annotated[float, Unit("deg")]
+Percent = Annotated[float, Unit("percent")]
+Milliseconds = Annotated[float, Unit("ms", minimum=0.0)]
+
 
 def field_units(element_type: type) -> Mapping[str, Unit]:
     """Return the unit of every field of an element class that has one.

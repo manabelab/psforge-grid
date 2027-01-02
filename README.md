@@ -254,7 +254,7 @@ Results of a calculation belong to the package that makes them. psforge-grid has
 - A result is a dict from table name to rows: `<analysis>_run` with one `RunRow` (case, time, settings, versions, convergence), and tables such as `<analysis>_bus`.
 - A row is a frozen dataclass of strings, finite numbers, booleans and `None`.
 - `bus_id`, `branch_id`, `generator_id`, `load_id` and `shunt_id` are ids of elements in the system.
-- A `float` field has a unit type such as `SystemPu`, and its name ends with the unit.
+- A `float` field has a unit type such as `SystemPu`, and its name ends with the unit. `psforge_grid.models.units` has the common ones, including `PowerMW`, `PowerMvar`, `CurrentKA`, `AngleDeg`, `Percent` and `Milliseconds`; define your own with `Annotated[float, Unit(...)]`.
 
 ```python
 from dataclasses import dataclass

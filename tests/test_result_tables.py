@@ -7,7 +7,20 @@ import pytest
 
 from psforge_grid import RunRow, validate_result_tables
 from psforge_grid.models import Branch, Bus, System
-from psforge_grid.models.units import CostUSD, Ratio, SystemPu, Unit, VoltagePu
+from psforge_grid.models.units import (
+    AngleDeg,
+    CostUSD,
+    CurrentKA,
+    Milliseconds,
+    Percent,
+    PowerMvar,
+    PowerMW,
+    Ratio,
+    SystemPu,
+    Unit,
+    VoltagePu,
+    field_units,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -165,3 +178,20 @@ class TestValues:
         (error,) = validate_result_tables(tables(my_bus=[BusRow("B1", value)]), system)
         assert error.startswith("my_bus.v_magnitude_pu: ")
         assert message in error
+
+
+def test_common_units_of_results_are_accepted_with_their_name_ending(system: System) -> None:
+    @dataclass(frozen=True)
+    class BranchRow:
+        branch_id: str
+        p_from_mw: PowerMW
+        q_from_mvar: PowerMvar
+        i_from_ka: CurrentKA
+        angle_deg: AngleDeg
+        loading_percent: Percent
+        computation_time_ms: Milliseconds
+
+    row = BranchRow("BR1", -50.0, -3.0, 0.2, -30.0, 41.0, 1.5)
+    assert validate_result_tables({"my_run": [RUN], "my_branch": [row]}, system) == []
+    symbols = [unit.symbol for unit in field_units(BranchRow).values()]
+    assert symbols == ["MW", "Mvar", "kA", "deg", "percent", "ms"]
